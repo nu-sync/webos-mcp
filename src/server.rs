@@ -2,28 +2,34 @@
 //! operation metrics. Generic over the device so the same handlers run against
 //! the live TV and a simulated one.
 use crate::{
-    error::TvError,
+    error::{TvError, outcome},
     metrics::{Metrics, Operation, Outcome},
-    session::{Action, ActionReport, Device, Observation, ObserveOptions, SessionOwner},
+    record::{MAX_SECONDS, Profile, Request as RecordingRequest},
+    session::{
+        Action, ActionReport, Device, Observation, ObserveOptions, SessionOwner, observation_id,
+    },
 };
 use base64::Engine;
 use rmcp::{
-    ServerHandler, ServiceExt,
+    RoleServer, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock},
+    service::{RxJsonRpcMessage, TxJsonRpcMessage},
     tool, tool_handler, tool_router,
+    transport::Transport,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The six MCP tools over one session. Every front end calls these handlers.
+/// The MCP tools over one session. Every front end calls these handlers.
 pub struct TvServer<D> {
     metrics: Metrics,
     session: SessionOwner<D>,
     /// Becomes true when the front end stops; calls in flight are then dropped.
     stopping: tokio::sync::watch::Receiver<bool>,
+    recording_stopping: tokio::sync::watch::Receiver<bool>,
 }
 
 impl<D> Clone for TvServer<D> {
@@ -32,6 +38,7 @@ impl<D> Clone for TvServer<D> {
             metrics: self.metrics.clone(),
             session: self.session.clone(),
             stopping: self.stopping.clone(),
+            recording_stopping: self.recording_stopping.clone(),
         }
     }
 }
@@ -146,6 +153,67 @@ pub struct ObserveParams {
         help = "Window for sampling a pixel change, 0 to 3000 [default: 0]"
     )]
     pub change_timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum RecordingAction {
+    Start,
+    Status,
+    Stop,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct RecordParams {
+    #[arg(long, value_enum, help = "Start, check, or stop a screen recording")]
+    pub action: RecordingAction,
+    #[arg(long, help = "Recording ID for status or stop")]
+    pub recording_id: Option<String>,
+    #[schemars(range(min = 1, max = 10))]
+    #[arg(long, help = "Recording timeout in seconds, 1 to 10 [default: 5]")]
+    pub timeout_seconds: Option<u8>,
+    #[arg(long, value_enum, help = "Capture profile [default: balanced]")]
+    pub profile: Option<Profile>,
+}
+
+impl RecordParams {
+    fn request(
+        self,
+        shutting_down: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<RecordingRequest, TvError> {
+        match self.action {
+            RecordingAction::Start => {
+                let seconds = self.timeout_seconds.unwrap_or(5);
+                if self.recording_id.is_some() || !(1..=MAX_SECONDS).contains(&seconds) {
+                    return Err(
+                        "Start requires no recording ID and a timeout of 1 to 10 seconds".into(),
+                    );
+                }
+                let id = observation_id().map_err(|_| "Could not create a recording ID")?;
+                Ok(RecordingRequest::Start {
+                    id,
+                    seconds,
+                    profile: self.profile.unwrap_or_default(),
+                    shutting_down,
+                })
+            }
+            RecordingAction::Status | RecordingAction::Stop => {
+                if self.timeout_seconds.is_some() || self.profile.is_some() {
+                    return Err("Timeout and profile are only accepted when starting".into());
+                }
+                let id = self
+                    .recording_id
+                    .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .ok_or("A valid recording ID is required")?;
+                Ok(match self.action {
+                    RecordingAction::Status => RecordingRequest::Status(id),
+                    _ => RecordingRequest::Stop(id),
+                })
+            }
+        }
+    }
 }
 
 fn observation_options(
@@ -396,6 +464,31 @@ impl<D: Device + 'static> TvServer<D> {
         result
     }
 
+    #[tool(
+        description = "Start, check, or stop an on-demand silent webOS UI recording. Requires trusted SSH and a configured TV recorder. Returns a local MP4 path on completion."
+    )]
+    pub async fn tv_record_clip(
+        &self,
+        Parameters(params): Parameters<RecordParams>,
+    ) -> CallToolResult {
+        let measurement = self.metrics.begin(Operation::Record);
+        let request = match params.request(self.recording_stopping.clone()) {
+            Ok(request) => request,
+            Err(error) => {
+                measurement.finish(error.outcome());
+                return CallToolResult::error(vec![ContentBlock::text(error.message())]);
+            }
+        };
+        let Some(result) = self.unless_stopping(self.session.record(request)).await else {
+            return stopped();
+        };
+        measurement.finish(outcome(&result));
+        match result {
+            Ok(report) => CallToolResult::structured(json!(report)),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.message())]),
+        }
+    }
+
     #[tool(description = "Close the TV session, reporting any unconfirmed cleanup.")]
     pub async fn tv_disconnect(&self) -> CallToolResult {
         let measurement = self.metrics.begin(Operation::Disconnect);
@@ -423,25 +516,30 @@ pub struct Front<D> {
     session: SessionOwner<D>,
     keepalive: tokio::task::JoinHandle<()>,
     stopping: tokio::sync::watch::Sender<bool>,
+    recording_stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl<D: Device + 'static> Front<D> {
     pub fn start(metrics: Metrics, session: SessionOwner<D>) -> Self {
         let (stopping, stopped) = tokio::sync::watch::channel(false);
+        let (recording_stopping, recording_stopped) = tokio::sync::watch::channel(false);
         Self {
             keepalive: session.start_keepalive(),
             server: TvServer {
                 metrics,
                 session: session.clone(),
                 stopping: stopped,
+                recording_stopping: recording_stopped,
             },
             session,
             stopping,
+            recording_stopping,
         }
     }
 
     /// Release the session. Returns whether cleanup was confirmed.
     pub async fn stop(self) -> bool {
+        self.recording_stopping.send_replace(true);
         self.keepalive.abort();
         let _ = self.keepalive.await;
         // Cancel any call still in flight, then wait for it to release the session.
@@ -464,6 +562,10 @@ impl<D: Device + 'static> Front<D> {
         let served = async {
             tokio::pin!(interrupt);
             // An interrupt during the handshake stops the server as well.
+            let transport = RecordingEof {
+                inner: transport.into_transport(),
+                stopping: self.recording_stopping.clone(),
+            };
             let running = tokio::select! {
                 running = self.server.clone().serve(transport) => running?,
                 () = &mut interrupt => return Ok(()),
@@ -474,6 +576,7 @@ impl<D: Device + 'static> Front<D> {
             tokio::select! {
                 finished = &mut waiting => finished.map(drop),
                 () = &mut interrupt => {
+                    self.recording_stopping.send_replace(true);
                     // Stop serving first so no new call starts during cleanup.
                     cancel.cancel();
                     waiting.await.map(drop)
@@ -484,6 +587,36 @@ impl<D: Device + 'static> Front<D> {
         .await;
         let cleaned = self.stop().await;
         served.map(|()| cleaned)
+    }
+}
+
+// The MCP transport drains in-flight responses after EOF. Cancel recording
+// publication when EOF is observed, before that drain can finish a clip.
+struct RecordingEof<T> {
+    inner: T,
+    stopping: tokio::sync::watch::Sender<bool>,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for RecordingEof<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let message = self.inner.receive().await;
+        if message.is_none() {
+            self.stopping.send_replace(true);
+        }
+        message
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
     }
 }
 

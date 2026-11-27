@@ -68,6 +68,21 @@ fn journey() -> Vec<(&'static str, &'static str, Value)> {
         ),
         ("tv_disconnect", "tv_disconnect", json!({})),
         ("tv_metrics", "tv_metrics", json!({})),
+        (
+            "tv_record_clip --action start --profile smooth --timeout-seconds 2",
+            "tv_record_clip",
+            json!({"action": "start", "profile": "smooth", "timeout_seconds": 2}),
+        ),
+        (
+            "tv_record_clip --action start --timeout-seconds 11",
+            "tv_record_clip",
+            json!({"action": "start", "timeout_seconds": 11}),
+        ),
+        (
+            "tv_record_clip --action stop",
+            "tv_record_clip",
+            json!({"action": "stop"}),
+        ),
     ]
 }
 
@@ -153,6 +168,14 @@ async fn session_results_equal_mcp_results_for_the_same_calls() -> TestResult<()
     let last = &expected[13]["structuredContent"]["operations"];
     assert_eq!(last["tv_press"]["count"], 5);
     assert_eq!(last["tv_observe"]["outcomes"]["failure"], 3);
+    for (result, expected_message) in expected[14..].iter().zip([
+        "TV is disconnected",
+        "Start requires no recording ID and a timeout of 1 to 10 seconds",
+        "A valid recording ID is required",
+    ]) {
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], expected_message);
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 # webos-mcp MVP specification
 
-Status: implementation contract, updated November 6, 2026. The local Rust server implements the six tools below. Live-device, portability, and performance claims are limited to the evidence in [verification status](docs/verification.md).
+Status: implementation contract, updated November 6, 2026. The local Rust server implements the tools below. Live-device, portability, and performance claims are limited to the evidence in [verification status](docs/verification.md).
 
 ## Outcome
 
@@ -51,6 +51,7 @@ Tools use typed JSON inputs. The server returns errors as tool failures with act
 | `tv_observe` | Optional `wait_ms`, `change_timeout_ms`. | Fresh MCP image, in the TV's own encoding (`image/jpeg` by default, `image/png` when lossless capture is requested), plus a new `observation_id`, visual-change classification, dimensions, timing, recovery, and unresolved-delivery metadata. | Allowed while connected, including when delivery is unresolved. A failed observation invalidates prior action authority and returns no old image. |
 | `tv_press` | Required `button`, `observation_id`; optional `count`, `observe`, `wait_ms`, `change_timeout_ms`. | Separate delivery and observation results; a new image and ID by default. | Requires the latest observation ID. `count` defaults to 1 and is bounded to 1–5, with paced presses. Supported buttons: `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, `BACK`, `HOME`. A batch consumes one observation ID. |
 | `tv_launch` | Required `app_id`, `observation_id`; optional `observe`, `wait_ms`, `change_timeout_ms`. | Separate delivery and observation results; a new image and ID by default. | Requires the latest observation ID. Launch consumes that ID; transport success does not establish the visible app. |
+| `tv_record_clip` | `action` is `start`, `status`, or `stop`. Start accepts an optional `profile` and `timeout_seconds` (1–10). Status and stop require the returned `recording_id`. | Recording ID while active. Local MP4 path and capture statistics on completion. | Uses a separate channel on trusted SSH to record the UI. Runs on demand and allows navigation during capture. One active recording per TV. Disconnect cancels an active capture and confirms cleanup. |
 | `tv_disconnect` | `{}` | Confirmed disconnection, already disconnected, or an explicit cleanup error. | Stop accepting actions and close owned resources. Failed or cancelled cleanup remains in `Closing` and blocks actions and reconnect. Repeated disconnect attempts never conceal unresolved cleanup; because the closed sockets cannot be re-confirmed, the error tells the caller to restart the server, which is the only way out of that state. |
 | `tv_metrics` | `{}` | Aggregate operation and stage statistics for the current server process. | Read-only and available in every live server state, including disconnected. No TV I/O or counter reset. |
 

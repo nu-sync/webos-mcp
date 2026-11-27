@@ -2,7 +2,7 @@
 
 Let an AI agent see and navigate your LG webOS TV.
 
-`webos-mcp` is a small [Model Context Protocol](https://modelcontextprotocol.io) server written in Rust. It runs on your computer, talks to one TV you have paired, and gives an agent two abilities: take a screenshot, and press a remote button. The agent looks at the screen, decides what to do, and looks again.
+`webos-mcp` is a small [Model Context Protocol](https://modelcontextprotocol.io) server written in Rust. It runs on your computer, talks to one TV you have paired, and lets an agent take screenshots, send remote buttons, and record short screen clips. The agent looks at the screen, decides what to do, and looks again.
 
 > **Status: early.** The full loop has been tested on one rooted TV from macOS. Windows, Linux, and other TV models are unverified. See [verification status](docs/verification.md) for what has and has not been tested.
 
@@ -14,6 +14,7 @@ Let an AI agent see and navigate your LG webOS TV.
 | `tv_observe` | Take a fresh screenshot and return an `observation_id` for the next action. |
 | `tv_press` | Press a remote button: `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, `BACK`, or `HOME`. |
 | `tv_launch` | Launch an app by its app ID. |
+| `tv_record_clip` | Start, check, or stop a short silent screen recording and get a local MP4. |
 | `tv_disconnect` | Close the session and confirm cleanup. |
 | `tv_metrics` | Report local timing and outcome counts for the tools above. |
 
@@ -65,6 +66,30 @@ Point the client at the release binary, with no arguments. It speaks MCP over st
 ```
 
 On Windows the binary is `webos-mcp.exe`.
+
+## Screen recording
+
+Recording is optional. On a supported rooted TV, provision compatible
+[Hyperion webOS release files](https://github.com/webosbrew/hyperion-webos/releases)
+(`hyperion-webos` and `libhalgal_backend.so`) in the private TV directory
+`/media/developer/webos-mcp-recorder`. The binary must be executable.
+The TV also needs Node.js, `timeout`, `flock`, GStreamer with a working
+`v4l2h264enc` encoder, and temporary disk space (up to about 830 MB per clip).
+Use trusted SSH setup as for screenshots.
+
+After connecting, call `tv_record_clip` with
+`{"action":"start","profile":"balanced","timeout_seconds":5}`. Keep the
+returned `recording_id` and pass it to `{"action":"status","recording_id":"..."}`
+or `{"action":"stop","recording_id":"..."}`. The timeout also stops and
+finalizes the recording automatically. While it records, the ordinary
+observation and navigation tools are available.
+
+`balanced` targets 1280×720 at 30 fps. `smooth` targets 640×360 at 60 fps.
+The actual capture rate varies with the TV and its workload. Successful
+completion returns the measured rate, the largest gap between captured frames,
+and an absolute path to a silent MP4 in the computer's per-user application
+data directory. Clips capture the webOS interface. Audio and separate playback
+layers are outside the recording profile.
 
 ## How an agent uses it
 

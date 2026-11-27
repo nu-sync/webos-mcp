@@ -1,10 +1,11 @@
 //! The live TV behind a session: pairing credentials, pinned sockets, and capture.
 use crate::setup;
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use webos_mcp::{
     capture::{CaptureConfig, CapturedImage, RecoveringCapture},
     error::{TvError, outcome},
     metrics::{Metrics, Operation, Outcome, Stage},
+    record::{Job, Report as RecordingReport, Request as RecordingRequest},
     session::{Action, Device},
     transport::{self, AuthenticatedSocket},
 };
@@ -14,6 +15,7 @@ pub struct LiveDevice {
     remote: Option<AuthenticatedSocket>,
     input: Option<AuthenticatedSocket>,
     capture: Option<RecoveringCapture>,
+    recording: Option<Job>,
     cleanup_unconfirmed: bool,
 }
 impl LiveDevice {
@@ -23,6 +25,7 @@ impl LiveDevice {
             remote: None,
             input: None,
             capture: None,
+            recording: None,
             cleanup_unconfirmed: false,
         }
     }
@@ -141,9 +144,66 @@ impl Device for LiveDevice {
             .await
             .map_err(TvError::from)
     }
+    async fn record(
+        &mut self,
+        request: RecordingRequest,
+        directory: PathBuf,
+    ) -> Result<RecordingReport, TvError> {
+        match request {
+            RecordingRequest::Start {
+                profile,
+                seconds,
+                id,
+                shutting_down,
+            } => {
+                if let Some(job) = &self.recording {
+                    if job.running() {
+                        return Err("A screen recording is already active".into());
+                    }
+                    if !job.cleanup_confirmed() {
+                        return Err("Previous recording cleanup could not be confirmed".into());
+                    }
+                }
+                let channel = self
+                    .capture
+                    .as_ref()
+                    .ok_or("SSH capture is unavailable")?
+                    .recording_channel()
+                    .await?;
+                let job = self.recording.insert(Job::start(
+                    channel,
+                    id,
+                    profile,
+                    seconds,
+                    directory,
+                    shutting_down,
+                ));
+                job.ready().await
+            }
+            RecordingRequest::Status(id) => self
+                .recording
+                .as_ref()
+                .filter(|job| job.matches(&id))
+                .ok_or("Unknown recording ID")?
+                .status(),
+            RecordingRequest::Stop(id) => {
+                self.recording
+                    .as_mut()
+                    .filter(|job| job.matches(&id))
+                    .ok_or("Unknown recording ID")?
+                    .stop()
+                    .await
+            }
+        }
+    }
+
     async fn close(&mut self) -> Result<(), TvError> {
         let prior_uncertainty = self.cleanup_unconfirmed;
         self.cleanup_unconfirmed = true;
+        let recording = match self.recording.as_mut() {
+            Some(job) => job.close().await,
+            None => Ok(()),
+        };
         let input = match self.input.take() {
             Some(s) => s.close().await,
             None => Ok(()),
@@ -156,13 +216,18 @@ impl Device for LiveDevice {
             Some(s) => s.close().await.map_err(TvError::from),
             None => Ok(()),
         };
-        if prior_uncertainty || input.is_err() || remote.is_err() || capture.is_err() {
+        if prior_uncertainty
+            || recording.is_err()
+            || input.is_err()
+            || remote.is_err()
+            || capture.is_err()
+        {
             // The sockets are gone and the flag never clears, so only a new
             // process can release this session. Say so instead of implying a
             // later disconnect could succeed.
             let message =
                 "TV cleanup could not be confirmed; restart the MCP server before reconnecting";
-            let timed_out = [input, remote, capture]
+            let timed_out = [recording, input, remote, capture]
                 .iter()
                 .any(|closed| outcome(closed) == Outcome::Timeout);
             return Err(if timed_out {

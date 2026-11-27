@@ -6,7 +6,7 @@
 //! framing differs: arguments arrive as flags instead of JSON, and image bytes
 //! are written to a file instead of being inlined as base64.
 use crate::{
-    server::{Front, LaunchParams, ObserveParams, PressParams, TvServer},
+    server::{Front, LaunchParams, ObserveParams, PressParams, RecordParams, TvServer},
     session::Device,
 };
 use base64::Engine;
@@ -109,6 +109,9 @@ pub enum ToolCall {
     /// Close the TV session, reporting any unconfirmed cleanup
     #[command(name = "tv_disconnect")]
     Disconnect,
+    /// Start, check, or stop a silent screen recording
+    #[command(name = "tv_record_clip")]
+    Record(RecordParams),
     /// Read local aggregate timings and outcomes without contacting the TV
     #[command(name = "tv_metrics")]
     Metrics,
@@ -122,6 +125,7 @@ impl ToolCall {
             Self::Press(_) => "tv_press",
             Self::Launch(_) => "tv_launch",
             Self::Disconnect => "tv_disconnect",
+            Self::Record(_) => "tv_record_clip",
             Self::Metrics => "tv_metrics",
         }
     }
@@ -144,6 +148,7 @@ impl<D: Device + 'static> TvServer<D> {
             ToolCall::Press(params) => self.tv_press(Parameters(params)).await,
             ToolCall::Launch(params) => self.tv_launch(Parameters(params)).await,
             ToolCall::Disconnect => self.tv_disconnect().await,
+            ToolCall::Record(params) => self.tv_record_clip(Parameters(params)).await,
             ToolCall::Metrics => self.tv_metrics(),
         }
     }
@@ -445,7 +450,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(mcp.len(), 6);
+        assert_eq!(mcp.len(), 7);
         assert_eq!(cli_tools(), mcp);
     }
 

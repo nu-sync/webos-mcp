@@ -669,6 +669,16 @@ impl RecoveringCapture {
     ) -> Result<CapturedImage, CaptureError> {
         self.0.capture_inner(Some((metrics, operation))).await
     }
+    pub async fn recording_channel(&self) -> Result<russh::Channel<client::Msg>, TvError> {
+        let CaptureState::Connected(session) = &self.0.state else {
+            return Err("SSH capture is unavailable".into());
+        };
+        tokio::time::timeout(Duration::from_secs(5), session.0.channel_open_session())
+            .await
+            .map_err(|_| TvError::timeout("Opening the recording channel timed out"))?
+            .map_err(|_| "Could not open the recording channel".into())
+    }
+
     pub async fn close(&mut self) -> Result<(), CaptureError> {
         self.0.close().await
     }

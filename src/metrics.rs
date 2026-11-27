@@ -18,15 +18,18 @@ pub enum Operation {
     Launch,
     #[serde(rename = "tv_disconnect")]
     Disconnect,
+    #[serde(rename = "tv_record_clip")]
+    Record,
 }
 
 impl Operation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Connect,
         Self::Observe,
         Self::Press,
         Self::Launch,
         Self::Disconnect,
+        Self::Record,
     ];
 
     fn stages(self) -> &'static [Stage] {
@@ -56,6 +59,7 @@ impl Operation {
                 Stage::ConnectionCleanup,
             ],
             Self::Disconnect => &[Stage::ConnectionCleanup],
+            Self::Record => &[],
         }
     }
 }
@@ -460,7 +464,8 @@ mod tests {
                 "tv_disconnect",
                 "tv_launch",
                 "tv_observe",
-                "tv_press"
+                "tv_press",
+                "tv_record_clip"
             ]
         );
         let press_keys: Vec<_> = value["operations"]["tv_press"]

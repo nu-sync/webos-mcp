@@ -8,5 +8,6 @@ pub mod transport;
 
 pub mod cli;
 pub mod metrics;
+pub mod record;
 pub mod server;
 pub mod session;

@@ -10,7 +10,7 @@ Follow [SPEC.md](SPEC.md) and the [TV session model](statechart/README.md). Targ
 
 ## Completion
 
-The six specified tools run through the real stdio MCP server; lifecycle and onboarding models match the implementation; setup and secure credential reuse work on each verified platform; screenshots are fresh, private, and honest about unsupported capture; uncertain delivery cannot cause an unsafe retry. A user-authorized TV journey demonstrates the real loop, owned resources close, and the published support matrix distinguishes tested combinations from gaps. Performance is measured without requiring a 2–3× gain.
+The specified tools run through the real stdio MCP server; lifecycle and onboarding models match the implementation; setup and secure credential reuse work on each verified platform; screenshots are fresh, private, and honest about unsupported capture; uncertain delivery cannot cause an unsafe retry. A user-authorized TV journey demonstrates the real loop, owned resources close, and the published support matrix distinguishes tested combinations from gaps. Performance is measured without requiring a 2–3× gain.
 
 ## Unit model
 Status: complete
@@ -24,7 +24,7 @@ Evidence: [Session report](statechart/report.md), [onboarding report](statechart
 Status: complete
 Depends on: model
 Write scope: Cargo manifests, Rust server entry point, MCP transport and integration tests
-Acceptance: A Rust rmcp stdio process exposes the six specified tool schemas, starts disconnected, sends diagnostics only to stderr, handles EOF, returns a metrics snapshot while disconnected, and responds with explicit not-ready errors for TV operations until backends exist.
+Acceptance: A Rust rmcp stdio process exposes the specified tool schemas, starts disconnected, sends diagnostics only to stderr, handles EOF, returns a metrics snapshot while disconnected, and responds with explicit not-ready errors for TV operations until backends exist.
 Verification: Run cargo fmt --check, cargo clippy, cargo test, and a real MCP client subprocess test of discovery, validation, responses, and clean shutdown; no TV interaction.
 Evidence: [MCP client and EOF integration tests](tests/stdio.rs); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed locally. No TV backend was exercised.
 
@@ -43,6 +43,19 @@ Write scope: capture capability adapters, TV trust configuration, setup capabili
 Acceptance: A successful observation returns a newly captured valid image, observation ID, and honest pixel-change metadata; unsupported capture is explicit. Provide a validated optional rooted SSH path with host-key verification and user-supplied authentication, and test any undocumented unrooted path before claiming support. Prevent stale images, unsafe returned URLs, and secret/image logging.
 Verification: Exercise success, stale-frame prevention, complete image validation, SSH input lifetime, timeout, URL restrictions, size bounds, identity changes, and owned-file cleanup with fake endpoints; verify the supported real TV backend only when access and a non-disruptive observation are available. Check portability of the selected SSH and credential adapters on each target OS.
 Evidence: [Capture and recovery tests](src/capture/tests.rs) cover bounded pre-command retries, invalid images, limits, transfer failures, and cleanup cancellation. Live reconnect and cross-platform behavior remain unverified; see [verification status](docs/verification.md).
+
+## Unit recording
+
+Status: implemented
+Depends on: capture and session
+Acceptance: Start a bounded silent recording on demand, allow navigation while
+it runs, and return a local MP4 after explicit stop or automatic timeout.
+Reject overlapping starts and mismatched IDs. Confirm remote cleanup before
+publishing a clip.
+Verification: Exercise tool discovery and argument validation through both
+front ends. Use synthetic MP4 metadata and payloads for output validation.
+Run start, status, stop, timeout, and disconnect against a compatible private
+test device when available.
 
 ## Unit session
 Status: running
@@ -64,7 +77,7 @@ Evidence: [Metrics implementation and tests](src/metrics.rs) and [MCP tests](tes
 Status: running
 Depends on: metrics
 Write scope: MCP tool handlers, end-to-end fake-device tests, and setup/help documentation
-Acceptance: The real compiled stdio server implements connect, observe, press, launch, disconnect, and read-only metrics with typed schemas, native image results, explicit busy and uncertain errors, and no secrets in logs. MCP server and TV session lifetimes remain separate.
+Acceptance: The real compiled stdio server implements connect, observe, press, launch, record, disconnect, and read-only metrics with typed schemas, native image results, explicit busy and uncertain errors, and no secrets in logs. MCP server and TV session lifetimes remain separate.
 Verification: Launch the compiled server with an MCP client against a fake device; verify image MIME and bytes, results and error semantics, multiple calls reusing connections, metrics available while disconnected, EOF shutdown, and visible resource cleanup. Validate the client actually displays returned images when that client is available.
 Evidence: [MCP protocol tests](tests/stdio.rs) and result-shape tests in [the server](src/main.rs) cover required IDs, validation, delivery/observation separation, metrics, and EOF. Full connected-device MCP fault injection and live combined-action journeys remain to be verified.
 

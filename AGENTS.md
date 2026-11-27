@@ -4,7 +4,7 @@
 
 ## Start here
 
-- [SPEC.md](SPEC.md) defines the MVP, six MCP tools, onboarding, security boundaries, and acceptance criteria.
+- [SPEC.md](SPEC.md) defines the MVP, MCP tools, onboarding, security boundaries, and acceptance criteria.
 - [plan.md](plan.md) orders the implementation and verification work. Update a unit's status and link evidence as work progresses.
 - [statechart/README.md](statechart/README.md) explains the TV session model, its assumptions, and how to rerun TLC.
 
@@ -28,6 +28,7 @@ Use the optimized binary for normal MCP operation and performance measurements. 
 - `src/session.rs`: observation authority, action delivery, request arbitration, and lifecycle ownership, over any `Device` and an injectable state directory.
 - `src/transport.rs`: pinned control and button connections.
 - `src/capture.rs`: trusted SSH capture, bounded recovery, image validation, and capture-stage metrics.
+- `src/record.rs` and `src/record/worker.js`: bounded UI recording, TV-side capture and encoding, and local clip validation and retention.
 - `src/setup.rs` and `src/local_store.rs`: onboarding and credential persistence.
 - `src/error.rs`: the shared error type; a fixed message plus a typed timeout or failure outcome.
 - `src/metrics.rs`: bounded, in-memory aggregates with fixed labels.

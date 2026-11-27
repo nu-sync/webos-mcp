@@ -4,6 +4,7 @@ use crate::{
     capture::CapturedImage,
     error::{TvError, outcome},
     metrics::{Metrics, Operation, Stage},
+    record::{Report as RecordingReport, Request as RecordingRequest},
 };
 use fs2::FileExt;
 use serde::Serialize;
@@ -49,6 +50,13 @@ pub trait Device: Send {
             measurement.finish(outcome(&result));
             result
         }
+    }
+    fn record(
+        &mut self,
+        _request: RecordingRequest,
+        _directory: PathBuf,
+    ) -> impl std::future::Future<Output = Result<RecordingReport, TvError>> + Send {
+        async { Err("Recording backend is unavailable".into()) }
     }
     fn close(&mut self) -> impl std::future::Future<Output = Result<(), TvError>> + Send;
 }
@@ -150,7 +158,7 @@ pub struct ActionReport {
 }
 const UNRESOLVED: &str = "An earlier action has unresolved delivery; actions are blocked until the user checks the TV and runs `webos-mcp acknowledge-delivery`";
 
-fn observation_id() -> Result<String, &'static str> {
+pub(crate) fn observation_id() -> Result<String, &'static str> {
     let mut bytes = [0u8; 16];
     rustls::crypto::ring::default_provider()
         .secure_random
@@ -593,6 +601,16 @@ impl<D: Device + 'static> SessionOwner<D> {
             observation_error,
         })
     }
+    pub async fn record(&self, request: RecordingRequest) -> Result<RecordingReport, TvError> {
+        let _request = self.requests.try_lock().map_err(|_| "TV session is busy")?;
+        let mut state = self.state.lock().await;
+        match &mut *state {
+            State::Connected(s) => s.device.record(request, self.state_dir.directory()?).await,
+            State::Closing(_) => Err("TV cleanup is incomplete".into()),
+            State::Disconnected => Err("TV is disconnected".into()),
+        }
+    }
+
     pub async fn disconnect(&self) -> Result<&'static str, TvError> {
         let _request = self.requests.try_lock().map_err(|_| "TV session is busy")?;
         self.close().await

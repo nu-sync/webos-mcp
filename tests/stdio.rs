@@ -34,7 +34,8 @@ async fn mcp_client_exercises_validation_and_metrics_without_a_tv()
             "tv_launch",
             "tv_metrics",
             "tv_observe",
-            "tv_press"
+            "tv_press",
+            "tv_record_clip"
         ])
     );
     let press = tools.iter().find(|tool| tool.name == "tv_press").unwrap();
@@ -154,7 +155,7 @@ async fn mcp_client_exercises_validation_and_metrics_without_a_tv()
         );
         assert_eq!(metrics["operations"]["tv_connect"]["count"], 0);
         assert_eq!(metrics["operations"]["tv_connect"]["mean_ms"], Value::Null);
-        assert_eq!(metrics["operations"].as_object().unwrap().len(), 5);
+        assert_eq!(metrics["operations"].as_object().unwrap().len(), 6);
     }
     client.cancel().await?;
     Ok(())
