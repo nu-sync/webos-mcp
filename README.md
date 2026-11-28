@@ -187,6 +187,22 @@ cargo test --release --test live_connect_stages -- --ignored --nocapture
 
 `live_observe` is also read-only: it captures screenshots into `WEBOS_MCP_EVIDENCE_DIR` without pressing anything, and can alternate with another server binary named by `WEBOS_MCP_BASELINE_BIN` for `WEBOS_MCP_OBSERVE_ROUNDS` rounds.
 
+### Investigating a connection timeout
+
+On a rooted Linux TV with Python 3 and trusted root SSH access, run the following **before** the connection attempt. It starts a bounded TV-side capture, then runs a read-only CLI connect, metrics, and disconnect session. Use the current release binary, not an older installed copy.
+
+```sh
+mkdir -p -m 700 ~/private-webos-evidence
+python3 scripts/trace-connect.py --evidence-dir ~/private-webos-evidence \
+  --ssh root@TV_ADDRESS --interface tailscale0 --binary target/release/webos-mcp
+```
+
+Pass `--identity PATH` and repeat `--ssh-option KEY=VALUE` if needed for the existing trusted SSH configuration. The command prints the private run directory. `session.jsonl` contains the tool results and stage metrics; `tv-tcp.jsonl` contains timestamps, directions, ports, TCP flags, sequence numbers, and payload lengths for port 3001, but no packet payloads or IP addresses. The capture includes other port-3001 connections on that interface during the run. Treat the evidence as private. A nonzero exit or an error file means the trace may be incomplete; the remote capture ends after 30 seconds even if SSH disconnects.
+
+This captures a dedicated CLI attempt, not arbitrary MCP calls. It can show whether handshake bytes reached or left the TV, but cannot prove they reached the Mac; a simultaneous Mac-side packet capture requires packet-capture permission. An unsuccessful SSH setup, an offline TV, or traffic using another interface will leave that side unobserved.
+
+For normal MCP use, `scripts/mcp-trace.py` is an opt-in stdio wrapper around the server. It uses the same `--evidence-dir`, `--ssh`, `--ssh-option`, `--identity`, `--interface`, and `--binary` arguments. While the server runs, the wrapper keeps up to 2,048 TV-side packet headers in memory and saves them with a timestamp and capture status only when a `tv_connect` response reports a TLS handshake timeout. It reconnects its SSH capture when it ends and does not delay or retry TV calls. If capture is unavailable or not ready, the event records that limitation; an empty trace does not prove that no packets arrived. The SSH connection itself can affect network idle behavior. The wrapper requires Python 3 and Unix signal support. Configure your MCP client to start the wrapper in place of the server and restart that client to apply the change.
+
 More reading:
 
 - [SPEC.md](SPEC.md): scope, tool contracts, and security boundaries.
