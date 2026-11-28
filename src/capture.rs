@@ -2,6 +2,7 @@
 //! The TV's own encoding (JPEG by default, PNG when lossless) is returned as is.
 use crate::error::{TvError, outcome};
 use crate::metrics::{Metrics, Operation, Stage};
+use crate::session::ScreenContext;
 use russh::{
     ChannelMsg, client,
     keys::{PublicKey, PublicKeyOrCertificate, agent::client::AgentClient},
@@ -32,6 +33,46 @@ const CAPTURE: &str = r#"umask 077
  cat "$d/screen.png" || exit 1
  rm -rf "$d" || exit 1
  trap - EXIT HUP INT TERM"#;
+
+/// Read-only getters, run together; each prints one JSON line. They write no
+/// file on the TV, and `-w` ends each on its own if the caller goes away.
+const CONTEXT: &str = r#"luna-send -n 1 -w 1000 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null &
+ luna-send -n 1 -w 1000 luna://com.webos.service.tvpower/power/getPowerState '{}' </dev/null 2>/dev/null
+ wait"#;
+const MAX_CONTEXT: usize = 8 * 1024;
+
+/// A value the TV reported about itself, kept only when short and printable.
+fn reported(value: Option<&serde_json::Value>) -> Option<String> {
+    value?
+        .as_str()
+        .filter(|text| {
+            !text.is_empty()
+                && text.len() <= 128
+                && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        })
+        .map(str::to_owned)
+}
+
+/// Pick the foreground app and power state out of the getters' output. Lines
+/// arrive in either order; a missing, refused, or malformed reply leaves its
+/// field unknown.
+pub fn parse_screen_context(output: &[u8]) -> ScreenContext {
+    let mut context = ScreenContext::default();
+    for line in output.split(|byte| *byte == b'\n') {
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if reply.get("returnValue").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        if reply.get("appId").is_some() {
+            context.foreground_app = reported(reply.get("appId"));
+        } else if reply.get("state").is_some() {
+            context.power_state = reported(reply.get("state"));
+        }
+    }
+    context
+}
 
 #[derive(Clone)]
 pub struct CaptureConfig {
@@ -677,6 +718,31 @@ impl RecoveringCapture {
             .await
             .map_err(|_| TvError::timeout("Opening the recording channel timed out"))?
             .map_err(|_| "Could not open the recording channel".into())
+    }
+
+    /// Ask the TV what is in front, on a channel of its own. Never touches
+    /// capture state: a failure here leaves capture and its recovery as they
+    /// were, and the caller bounds the wait.
+    pub async fn screen_context(&self) -> ScreenContext {
+        let CaptureState::Connected(session) = &self.0.state else {
+            return ScreenContext::default();
+        };
+        let Ok(mut channel) = session.0.channel_open_session().await else {
+            return ScreenContext::default();
+        };
+        if channel.exec(true, CONTEXT).await.is_err() {
+            return ScreenContext::default();
+        }
+        let mut output = Vec::new();
+        while let Some(message) = channel.wait().await {
+            if let ChannelMsg::Data { data } = message {
+                if output.len().saturating_add(data.len()) > MAX_CONTEXT {
+                    return ScreenContext::default();
+                }
+                output.extend_from_slice(&data);
+            }
+        }
+        parse_screen_context(&output)
     }
 
     pub async fn close(&mut self) -> Result<(), CaptureError> {

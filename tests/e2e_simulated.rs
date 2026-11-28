@@ -14,8 +14,8 @@ use base64::Engine;
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use support::simulated_tv::{
-    FAIL_NEXT_CAPTURE, HANG_NEXT_CAPTURE, HANGING_BUTTON, Shared, SimulatedTv, UNCERTAIN_BUTTON,
-    simulated_tv,
+    FAIL_NEXT_CAPTURE, HANG_CONTEXT, HANG_NEXT_CAPTURE, HANGING_BUTTON, HOME_APP, NO_POWER_STATE,
+    Shared, SimulatedTv, UNCERTAIN_BUTTON, simulated_tv,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use webos_mcp::{
@@ -220,6 +220,9 @@ async fn a_connected_journey_gives_the_same_results_images_and_tv_inputs() -> Te
     );
     assert_eq!(text(1), "TV is already connected");
     assert_eq!(meta(2)["visual_change"], "first");
+    assert_eq!(meta(2)["foreground_app"], HOME_APP);
+    assert_eq!(meta(2)["power_state"], "Active");
+    assert_eq!(meta(3)["foreground_app"], HOME_APP);
     assert_eq!(meta(3)["delivery"], "sent");
     assert_eq!(meta(3)["visual_change"], "changed");
     assert_eq!(meta(4)["delivery"], "not_sent");
@@ -236,7 +239,14 @@ async fn a_connected_journey_gives_the_same_results_images_and_tv_inputs() -> Te
     assert_eq!(meta(8)["delivery"], "sent");
     assert_eq!(meta(8)["observation_error"], "Capture transfer failed");
     assert_eq!(meta(8)["do_not_repeat_action"], true);
+    assert!(
+        meta(8).get("foreground_app").is_none(),
+        "no frame, no context"
+    );
     assert_eq!(meta(10)["delivery"], "sent");
+    assert_eq!(meta(10)["foreground_app"], "example.app");
+    assert_eq!(meta(10)["power_state"], "Active");
+    assert_eq!(meta(12)["foreground_app"], "example.app");
     assert_eq!(meta(11)["delivery"], "unknown");
     assert_eq!(meta(12)["delivery_unresolved"], true);
     assert_eq!(meta(13)["delivery"], "not_sent");
@@ -265,6 +275,60 @@ async fn a_connected_journey_gives_the_same_results_images_and_tv_inputs() -> Te
             "capture",
             "close",
             "establish",
+            "close",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_screen_context_is_null_in_both_front_ends_and_blocks_nothing() -> TestResult<()>
+{
+    let steps = [
+        call("tv_connect"),
+        call("tv_observe"),
+        launch(NO_POWER_STATE),
+        // The read never returns here; the launch is still reported as sent.
+        launch(HANG_CONTEXT),
+        press("RIGHT", "latest"),
+        call("tv_metrics"),
+        call("tv_disconnect"),
+    ];
+    let (_root, mcp_state, cli_state, cli_images) = directories()?;
+    let mcp = through_mcp(&steps, &mcp_state).await?;
+    let (cli, report) = through_cli(&steps, &cli_state, &cli_images).await?;
+    assert_eq!(cli, mcp);
+    assert_eq!(report.calls, CallsOutcome::AllSucceeded);
+
+    let meta = |index: usize| &mcp.results[index]["structuredContent"];
+    assert_eq!(meta(2)["delivery"], "sent");
+    assert_eq!(meta(2)["foreground_app"], NO_POWER_STATE);
+    assert_eq!(meta(2)["power_state"], Value::Null);
+    for index in [3, 4] {
+        assert_eq!(meta(index)["delivery"], "sent");
+        assert_eq!(meta(index)["observation_error"], Value::Null);
+        assert_eq!(meta(index)["foreground_app"], Value::Null);
+        assert_eq!(meta(index)["power_state"], Value::Null);
+        assert_eq!(meta(index)["visual_change"], "changed");
+    }
+    let context = |tool: &str| &meta(5)["stages"][tool]["context_read"]["outcomes"];
+    assert_eq!(context("tv_observe")["success"], 1);
+    assert_eq!(context("tv_launch")["failure"], 1);
+    assert_eq!(context("tv_launch")["timeout"], 1);
+    assert_eq!(context("tv_press")["timeout"], 1);
+    assert_eq!(mcp.images.len(), 4);
+    assert_eq!(mcp.marker, b"C");
+    assert_eq!(
+        mcp.tv,
+        [
+            "establish",
+            "capture",
+            "launch sim.no-power-state",
+            "capture",
+            "launch sim.hang-context",
+            "capture",
+            "press RIGHT x1",
+            "capture",
             "close",
         ]
     );
@@ -305,6 +369,77 @@ async fn acknowledgement_unblocks_both_front_ends_the_same_way() -> TestResult<(
     assert_eq!(report.calls, CallsOutcome::AllSucceeded);
     assert_eq!(mcp.results[2]["structuredContent"]["delivery"], "sent");
     assert_eq!(mcp.marker, b"C");
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_session_acknowledgement_unblocks_both_front_ends_the_same_way() -> TestResult<()> {
+    let blocked = [
+        call("tv_connect"),
+        call("tv_observe"),
+        press(UNCERTAIN_BUTTON, "latest"),
+        call("tv_disconnect"),
+    ];
+    let acknowledge = || {
+        Step(
+            "tv_acknowledge_delivery",
+            json!({"observation_id": "latest"}),
+        )
+    };
+    // Too recent: refused, and the following press stays blocked.
+    let early = [
+        call("tv_connect"),
+        call("tv_observe"),
+        acknowledge(),
+        press("RIGHT", "latest"),
+        call("tv_disconnect"),
+    ];
+    let settled = [
+        call("tv_connect"),
+        acknowledge(),
+        call("tv_observe"),
+        acknowledge(),
+        call("tv_observe"),
+        press("RIGHT", "latest"),
+        call("tv_disconnect"),
+    ];
+    let (_root, mcp_state, cli_state, cli_images) = directories()?;
+    through_mcp(&blocked, &mcp_state).await?;
+    through_cli(&blocked, &cli_state, &cli_images).await?;
+
+    let mcp = through_mcp(&early, &mcp_state).await?;
+    let early_images = cli_images.with_file_name("cli-images-early");
+    std::fs::create_dir(&early_images)?;
+    let (cli, _) = through_cli(&early, &cli_state, &early_images).await?;
+    assert_eq!(cli, mcp);
+    assert_eq!(mcp.results[2]["isError"], true);
+    assert_eq!(mcp.results[3]["structuredContent"]["delivery"], "not_sent");
+    assert_eq!(mcp.marker, b"P");
+
+    for state in [&mcp_state, &cli_state] {
+        std::fs::File::options()
+            .write(true)
+            .open(state.join("action-state"))?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))?;
+    }
+    let mcp = through_mcp(&settled, &mcp_state).await?;
+    let settled_images = cli_images.with_file_name("cli-images-settled");
+    std::fs::create_dir(&settled_images)?;
+    let (cli, _) = through_cli(&settled, &cli_state, &settled_images).await?;
+    assert_eq!(cli, mcp);
+    // Without this session's own look the tool refuses, even once settled.
+    assert_eq!(mcp.results[1]["isError"], true);
+    assert_eq!(mcp.results[3]["isError"], false);
+    assert_eq!(mcp.results[5]["structuredContent"]["delivery"], "sent");
+    assert_eq!(mcp.marker, b"C");
+    // The earlier, uncertain button is never sent again.
+    assert_eq!(
+        mcp.tv
+            .iter()
+            .filter(|event| event.starts_with("press"))
+            .count(),
+        1
+    );
     Ok(())
 }
 

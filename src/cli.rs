@@ -6,7 +6,9 @@
 //! framing differs: arguments arrive as flags instead of JSON, and image bytes
 //! are written to a file instead of being inlined as base64.
 use crate::{
-    server::{Front, LaunchParams, ObserveParams, PressParams, RecordParams, TvServer},
+    server::{
+        AcknowledgeParams, Front, LaunchParams, ObserveParams, PressParams, RecordParams, TvServer,
+    },
     session::Device,
 };
 use base64::Engine;
@@ -97,7 +99,7 @@ pub enum ToolCall {
     /// Connect to the configured TV without waking it
     #[command(name = "tv_connect")]
     Connect,
-    /// Capture a fresh TV image and observation ID
+    /// Capture a fresh TV image, observation ID, foreground app, and power state
     #[command(name = "tv_observe")]
     Observe(ObserveParams),
     /// Send one to five paced button presses using the latest observation ID
@@ -106,6 +108,9 @@ pub enum ToolCall {
     /// Launch an app using the latest observation ID
     #[command(name = "tv_launch")]
     Launch(LaunchParams),
+    /// Clear the block left by an action whose delivery could not be confirmed
+    #[command(name = "tv_acknowledge_delivery")]
+    Acknowledge(AcknowledgeParams),
     /// Close the TV session, reporting any unconfirmed cleanup
     #[command(name = "tv_disconnect")]
     Disconnect,
@@ -124,6 +129,7 @@ impl ToolCall {
             Self::Observe(_) => "tv_observe",
             Self::Press(_) => "tv_press",
             Self::Launch(_) => "tv_launch",
+            Self::Acknowledge(_) => "tv_acknowledge_delivery",
             Self::Disconnect => "tv_disconnect",
             Self::Record(_) => "tv_record_clip",
             Self::Metrics => "tv_metrics",
@@ -134,6 +140,7 @@ impl ToolCall {
         match self {
             Self::Press(params) => Some(&mut params.observation_id),
             Self::Launch(params) => Some(&mut params.observation_id),
+            Self::Acknowledge(params) => Some(&mut params.observation_id),
             _ => None,
         }
     }
@@ -147,6 +154,7 @@ impl<D: Device + 'static> TvServer<D> {
             ToolCall::Observe(params) => self.tv_observe(Parameters(params)).await,
             ToolCall::Press(params) => self.tv_press(Parameters(params)).await,
             ToolCall::Launch(params) => self.tv_launch(Parameters(params)).await,
+            ToolCall::Acknowledge(params) => self.tv_acknowledge_delivery(Parameters(params)).await,
             ToolCall::Disconnect => self.tv_disconnect().await,
             ToolCall::Record(params) => self.tv_record_clip(Parameters(params)).await,
             ToolCall::Metrics => self.tv_metrics(),
@@ -450,7 +458,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(mcp.len(), 7);
+        assert_eq!(mcp.len(), 8);
         assert_eq!(cli_tools(), mcp);
     }
 
