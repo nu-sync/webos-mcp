@@ -35,4 +35,4 @@ shlex = "1"
 rcgen = "0.14"
 rmcp = { version = "3.9.0", features = ["client", "transport-child-process"] }
 tempfile = "3"
-tokio = { version = "1", features = ["process", "time", "io-util"] }
+tokio = { version = "1", features = ["process", "time", "io-util", "test-util"] }

@@ -7,13 +7,19 @@ use webos_mcp::{
     capture::CapturedImage,
     error::TvError,
     metrics::Metrics,
-    session::{Action, Device},
+    session::{Action, Device, ScreenContext},
 };
 
 /// Launching this app makes the next capture fail.
 pub const FAIL_NEXT_CAPTURE: &str = "sim.fail-next-capture";
 /// Launching this app makes the next capture never return.
 pub const HANG_NEXT_CAPTURE: &str = "sim.hang-next-capture";
+/// While this app is in front, reading the screen context never returns.
+pub const HANG_CONTEXT: &str = "sim.hang-context";
+/// While this app is in front, the power state cannot be read.
+pub const NO_POWER_STATE: &str = "sim.no-power-state";
+/// The app reported in front before any launch and after HOME.
+pub const HOME_APP: &str = "sim.home";
 /// Pressing this button fails with delivery unknown.
 pub const UNCERTAIN_BUTTON: &str = "BACK";
 /// Pressing this button never returns from the send.
@@ -131,6 +137,20 @@ impl Device for SimulatedTv {
             std::future::pending::<()>().await;
         }
         Ok(image)
+    }
+
+    async fn context(&mut self) -> ScreenContext {
+        let (hang, app) = {
+            let tv = self.0.lock().unwrap();
+            (tv.app == HANG_CONTEXT, tv.app.clone())
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
+        ScreenContext {
+            power_state: (app != NO_POWER_STATE).then(|| "Active".into()),
+            foreground_app: Some(if app.is_empty() { HOME_APP.into() } else { app }),
+        }
     }
 
     async fn close(&mut self) -> Result<(), TvError> {

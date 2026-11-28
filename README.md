@@ -11,10 +11,11 @@ Let an AI agent see and navigate your LG webOS TV.
 | Tool | Purpose |
 | --- | --- |
 | `tv_connect` | Open a session with the paired TV and report whether screenshots are available. |
-| `tv_observe` | Take a fresh screenshot and return an `observation_id` for the next action. |
+| `tv_observe` | Take a fresh screenshot and return an `observation_id` for the next action, with the TV's `foreground_app` and `power_state`. |
 | `tv_press` | Press a remote button: `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, `BACK`, or `HOME`. |
 | `tv_launch` | Launch an app by its app ID. |
 | `tv_record_clip` | Start, check, or stop a short silent screen recording and get a local MP4. |
+| `tv_acknowledge_delivery` | Clear the block left by a button whose delivery could not be confirmed, after a fresh look at the TV. Never resends it. |
 | `tv_disconnect` | Close the session and confirm cleanup. |
 | `tv_metrics` | Report local timing and outcome counts for the tools above. |
 
@@ -102,9 +103,11 @@ For example, `tv_press` with `{ "button": "RIGHT", "observation_id": "<latest ID
 
 Keep one server process and one session open while navigating.
 
+Every observation, including the one attached to an action, also reports `foreground_app` (the webOS app ID in front, such as `com.webos.app.hdmi1`) and `power_state` (such as `Active` or `Screen Saver`). HDMI inputs and protected video capture as black, so when `all_black` is true, read `foreground_app` before concluding which app is showing. Either field is `null` when the TV did not report it or did not answer within two seconds; the screenshot and ID are still valid. They are read over the SSH capture connection and are the TV's own report, not proof of what the panel shows.
+
 ## From a terminal
 
-The same six tools run from the command line, through the same handlers the MCP server uses. This is for trying things out and for end-to-end tests; the safety rules below apply unchanged.
+The same tools run from the command line, through the same handlers the MCP server uses. This is for trying things out and for end-to-end tests; the safety rules below apply unchanged.
 
 ```sh
 webos-mcp session --image-dir ./shots \
@@ -129,7 +132,7 @@ Two differences from MCP remain: a malformed call is rejected by the argument pa
 A TV is a shared screen, and a repeated button press can do the wrong thing. The server is strict about this:
 
 - **Look before you act.** Every action needs the ID from the latest screenshot. An old ID is rejected before anything is sent.
-- **No automatic retries.** If the server cannot tell whether a button press reached the TV, it blocks further actions, even after reconnecting, rather than risk sending it twice. Only you can lift that block: look at the TV, then run `webos-mcp acknowledge-delivery` in a terminal. An agent cannot do this through MCP.
+- **No automatic retries.** If the server cannot tell whether a button press reached the TV, it blocks further actions, even after reconnecting, rather than risk sending it twice. An agent can lift that block with `tv_acknowledge_delivery`, but only with the ID of a screenshot it took in the same session while blocked, and only once 30 seconds have passed since the button was sent. The button is never resent, and a new screenshot is required before the next action. You can also lift it yourself at any time: look at the TV, then run `webos-mcp acknowledge-delivery` in a terminal with no session connected.
 - **Sent is not the same as applied.** `delivery: sent` means the message left your computer. Check the screenshot to see what the TV did.
 - **A failed screenshot never returns an old image.** If the screenshot after an action fails, do not repeat the action; call `tv_observe`.
 - **A new screenshot does not mean the screen has settled.** `ui_settled` is always `unknown`.
