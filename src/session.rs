@@ -58,14 +58,34 @@ pub trait Device: Send {
     ) -> impl std::future::Future<Output = Result<RecordingReport, TvError>> + Send {
         async { Err("Recording backend is unavailable".into()) }
     }
-    /// Read what the TV reports about itself, to go with a frame. A field the
-    /// device cannot read is `None`; this never fails and must not send an
-    /// action or change what the TV shows. The session bounds it with
-    /// `CONTEXT_TIMEOUT`, so it may be dropped at any await point.
-    fn context(&mut self) -> impl std::future::Future<Output = ScreenContext> + Send {
-        async { ScreenContext::default() }
+    /// Capture a frame and, alongside it, read what the TV reports about
+    /// itself. The read must be requested no earlier than this capture's
+    /// request, and is returned unfinished: it owns what it needs, so the
+    /// session can wait for it after the frame or drop it at any await point.
+    /// The session bounds it with `CONTEXT_TIMEOUT` from the start of this
+    /// call. A field the device cannot read is `None`; the read never fails
+    /// the capture, sends an action, or changes what the TV shows. The
+    /// default reads nothing.
+    fn capture_with_context(
+        &mut self,
+        op: Operation,
+        metrics: &Metrics,
+    ) -> impl std::future::Future<Output = Result<(CapturedImage, ContextRead), TvError>> + Send
+    {
+        async move {
+            let image = self.capture_with_metrics(op, metrics).await?;
+            Ok((image, unknown_context()))
+        }
     }
     fn close(&mut self) -> impl std::future::Future<Output = Result<(), TvError>> + Send;
+}
+
+/// A context read started with a capture and not yet awaited.
+pub type ContextRead = std::pin::Pin<Box<dyn std::future::Future<Output = ScreenContext> + Send>>;
+
+/// A read that reports both fields as unknown at once.
+pub fn unknown_context() -> ContextRead {
+    Box::pin(std::future::ready(ScreenContext::default()))
 }
 
 /// What the TV says is in front, read alongside a frame. A black frame cannot
@@ -79,8 +99,8 @@ pub struct ScreenContext {
     /// The TV's power state, such as `Active` or `Screen Saver`.
     pub power_state: Option<String>,
 }
-/// Longest an observation waits for `Device::context` before reporting both
-/// fields as unknown.
+/// Longest a context read may run, from the start of the capture it is
+/// paired with, before an observation reports both fields as unknown.
 pub const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 
 type MakeDevice<D> = Arc<dyn Fn() -> D + Send + Sync>;
@@ -502,9 +522,12 @@ impl<D: Device + 'static> SessionOwner<D> {
         let sample_start = Instant::now();
         let mut samples = 0;
         let mut recovered = false;
-        let (image, visual_change) = loop {
-            let captured = s.device.capture_with_metrics(op, metrics).await;
-            let mut image = captured?;
+        // Each sample carries its own context read, started with its capture.
+        // Only the returned sample's read is kept; the others are dropped
+        // before the next capture starts, so at most one is held at a time.
+        let (image, visual_change, read, read_deadline) = loop {
+            let read_deadline = tokio::time::Instant::now() + CONTEXT_TIMEOUT;
+            let (mut image, read) = s.device.capture_with_context(op, metrics).await?;
             recovered |= image.recovered;
             image.recovered = recovered;
             samples += 1;
@@ -521,7 +544,7 @@ impl<D: Device + 'static> SessionOwner<D> {
                 || samples >= 4
                 || sample_start.elapsed() >= options.change_timeout
             {
-                break (image, change);
+                break (image, change, read, read_deadline);
             }
             tokio::time::sleep(
                 Duration::from_millis(150).min(
@@ -532,14 +555,17 @@ impl<D: Device + 'static> SessionOwner<D> {
             )
             .await;
             if sample_start.elapsed() >= options.change_timeout {
-                break (image, change);
+                break (image, change, read, read_deadline);
             }
+            drop(read);
         };
-        // Best effort, after the frame it describes. A failed or slow read
+        // Best effort, paired with the returned frame. A failed or slow read
         // costs only these fields: the frame and its ID are still returned,
-        // and nothing here touches delivery state.
+        // and nothing here touches delivery state. The stage measures what
+        // the read adds after the frame; a read already finished is kept even
+        // when the capture outlasted the bound.
         let measurement = metrics.stage(op, Stage::ContextRead);
-        let context = match tokio::time::timeout(CONTEXT_TIMEOUT, s.device.context()).await {
+        let context = match tokio::time::timeout_at(read_deadline, read).await {
             Ok(context) => {
                 let complete = context.foreground_app.is_some() && context.power_state.is_some();
                 measurement.finish(if complete {

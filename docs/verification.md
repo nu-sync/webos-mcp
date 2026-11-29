@@ -1,5 +1,37 @@
 # Verification status
 
+## Context read overlapped with capture — November 28, 2026
+
+An observation took about 0.35 s, of which about 0.11 s was the `foreground_app` and `power_state` read that ran after the frame. Each capture sample now requests its own read on a second SSH channel immediately after its capture channel, inside the capture call that owns the connection, so the getters run while the image transfers. Only the read paired with the returned frame is reported; a sample that is not returned drops its read before the next one starts. The two-second bound now counts from the start of each sample's capture call (including any reconnection during it), and a read that has already finished when the frame is in hand is kept even if the capture outlasted the bound. `context_read` now measures the wait after the frame, recorded once per returned observation.
+
+Two simpler designs were rejected after reading the code. Calling the old read concurrently with capture would always report `null`: recovery moves the SSH connection out of its state for the length of each capture, so the read would find no connection. Sharing the SSH handle would make confirmed disconnect depend on no read holding a copy, which recovery's own close cannot guarantee. The `russh` 0.65.1 client sets no channel limit. Channel opens on one handle are independent, data for a dropped channel is discarded, and a server close is answered even after the local end is gone. The reply buffers in the session's per-channel queue (100 messages; the reply is a handful). The session loop waits when a live channel's queue is full, which would also stall the capture channel, so leaving the reply unread during the transfer is safe only because it is that small. These points come from reading the library source, not from running it against the TV.
+
+**Simulated.** Session tests with paused time show that a 100 ms read beside a 200 ms capture adds nothing. They also cover a read that never answers (bounded at two seconds from the capture, not after it), a 1.8 s read that is waited for, a read that finished during a 3 s capture and is kept, a failed capture that drops its read unmeasured, and a failed read that keeps the frame and ID. Over three- and four-sample observations, an unanswered read from an earlier sample is dropped and costs nothing, the returned frame carries its own sample's read, there is one read per capture and never two held at once, the read is kept when the change window ends after a gap, and a later sample's read gets its own two seconds rather than what is left of the first sample's. Capture tests show that the capture's channel request is polled first, that a slow open is waited for within the bound, that a refused open reports nothing, that a hung open stops at the bound and reports a timeout, and that a failed capture returns at once. A recovered capture carries the read from the replacement connection. As negative controls, the tests caught a bound counted after the frame, a bound counted once per observation instead of per sample, keeping the first sample's read, and unbiased polling order (the ordering test repeats 32 times, so random order fails it in practice every run). The simulated journeys, including the hung-read and missing-field journey, still give equal MCP and CLI results.
+
+**Estimated, not measured.** From the code path: the read's open and exec go out right after the capture's (about one round trip), and the read took about 0.11 s against a capture of about 0.24 s. The observation should therefore wait close to zero for context instead of 0.11 s. That would put `tv_observe` near 0.24 s instead of 0.35 s, and `tv_press` with its screenshot near 0.72 s instead of 0.83 s. The saving applies once per observation, whatever the sample count. Extra TV work: one getter command per unreturned sample, so up to three more per four-sample observation. In the earlier hand check, each took about 0.03 s on the TV.
+
+**Loopback, simulated TV.** A one-off experiment, kept outside the repository, ran the real `CaptureSession` code (capture, `capture_paired`, `open_context`, `read_context`) against an in-process `russh` 0.65.1 server over loopback, through a proxy adding 5 ms each way. The server stood in for the TV with fixed delays: 200 ms before sending a 1280×720 JPEG in 32 KiB chunks, and 100 ms before the two getter replies. The old order was a capture followed by the context read on a new channel. Release build, 9 matched alternating trials each, median (range):
+
+| Case | Old order | Paired | Saving |
+| --- | --- | --- | --- |
+| Warm, one sample on a reused connection | 379 ms (377–384) | 247 ms (244–254) | 132 ms |
+| Cold, connect plus first sample | 441 ms (432–451) | 308 ms (305–329) | 133 ms |
+| Warm, four unchanged samples with 150 ms gaps | 1590 ms (1581–1605) | 1467 ms (1448–1483) | 123 ms |
+
+A capture alone took 250 ms (246–296), so the paired read added nothing measurable. Both channels ran at once on one `russh` connection, and the unread reply did not hold up the image. The saving is the read plus about one round trip, once per observation. This does not model the TV: its SSH server, its channel limit, and any slowdown of the compositor capture from running the getters beside it are still unmeasured.
+
+**On the TV, November 29, 2026.** The LG OLED65C5AUA (webOS 10.3.1, dropbear 2022.83) on Home, read-only: six sessions of `connect`, one cold and six warm `tv_observe`, alternating the installed binary (built from `07f39af`) and this change through the CLI front end, over Tailscale on the home LAN. No button or launch was sent.
+
+| Case | Installed | This change |
+| --- | --- | --- |
+| `tv_observe`, warm (n = 36) | 292 ms | 207 ms |
+| `tv_observe`, first in session (n = 6) | 303 ms | 191 ms |
+| `tv_connect` (n = 6) | 462 ms | 467 ms |
+
+Every observation from both binaries reported `foreground_app` and `power_state`, so the TV's SSH server accepted the second channel, and the saving, about 85 ms warm, matches the read plus a round trip. Whether the getters slow the capture itself was not separated out; the end-to-end time includes any such effect.
+
+**Not verified.** `tv_press` with its screenshot, observations on an HDMI input, and a TV that is slow after a resume were not timed with this change. The TV's per-connection channel limit was not checked. If a read is dropped while its channel is still opening, that channel can stay open, unused, until disconnect. Before, this needed a timed-out read. Now a failed capture can also cause it, though the open normally completes long before the frame. A capture that finishes first waits for the open within the bound, and a read dropped later already has its command running, so its channel closes when that command ends. A later live stage is to measure these.
+
 ## Foreground app and power state on observations — November 28, 2026
 
 A live session showing an HDMI input returned all-black frames, and the operator concluded the TV was inside a streaming app. Every observation now also reports `foreground_app` and `power_state`, read after the frame over the SSH capture connection with read-only `luna-send` getters. The paired control socket was not used: its manifest does not request the permissions these getters are expected to need, and the manifest was left unchanged so existing pairings are not disturbed. Whether the control socket would in fact refuse them was not tested.

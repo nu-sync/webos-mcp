@@ -2,7 +2,7 @@
 //! The TV's own encoding (JPEG by default, PNG when lossless) is returned as is.
 use crate::error::{TvError, outcome};
 use crate::metrics::{Metrics, Operation, Stage};
-use crate::session::ScreenContext;
+use crate::session::{CONTEXT_TIMEOUT, ContextRead, ScreenContext, unknown_context};
 use russh::{
     ChannelMsg, client,
     keys::{PublicKey, PublicKeyOrCertificate, agent::client::AgentClient},
@@ -35,7 +35,8 @@ const CAPTURE: &str = r#"umask 077
  trap - EXIT HUP INT TERM"#;
 
 /// Read-only getters, run together; each prints one JSON line. They write no
-/// file on the TV, and `-w` ends each on its own if the caller goes away.
+/// file on the TV, and `-w` ends each on its own if the caller goes away, so a
+/// dropped read leaves no command running for more than about a second.
 const CONTEXT: &str = r#"luna-send -n 1 -w 1000 luna://com.webos.applicationManager/getForegroundAppInfo '{}' </dev/null 2>/dev/null &
  luna-send -n 1 -w 1000 luna://com.webos.service.tvpower/power/getPowerState '{}' </dev/null 2>/dev/null
  wait"#;
@@ -300,8 +301,25 @@ impl CaptureSession {
         self.capture_inner(Some((metrics, operation))).await
     }
 
-    async fn capture_inner(
+    /// Capture a frame with a context read on a second channel of this
+    /// connection. The capture's channel is requested first; the read's
+    /// output is left for the caller, which may drop it.
+    pub async fn capture_paired(
         &mut self,
+        operation: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), CaptureError> {
+        let session = &*self;
+        pair_with_context(
+            session.capture_inner(Some((metrics, operation))),
+            open_context(&session.0),
+            |channel| Box::pin(read_context(channel)),
+        )
+        .await
+    }
+
+    async fn capture_inner(
+        &self,
         metrics: Option<(&Metrics, Operation)>,
     ) -> Result<CapturedImage, CaptureError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -368,6 +386,66 @@ impl CaptureSession {
         })
         .await
     }
+}
+
+/// Start the context getters on their own channel. `None` when the channel or
+/// the command is refused.
+async fn open_context(
+    session: &client::Handle<HostVerifier>,
+) -> Option<russh::Channel<client::Msg>> {
+    let channel = session.channel_open_session().await.ok()?;
+    channel.exec(true, CONTEXT).await.ok()?;
+    Some(channel)
+}
+
+/// Collect the getters' output. The SSH session buffers it while nobody
+/// waits, so a read started with a capture has usually finished by the time
+/// the frame is in hand.
+async fn read_context(mut channel: russh::Channel<client::Msg>) -> ScreenContext {
+    let mut output = Vec::new();
+    while let Some(message) = channel.wait().await {
+        if let ChannelMsg::Data { data } = message {
+            if output.len().saturating_add(data.len()) > MAX_CONTEXT {
+                return ScreenContext::default();
+            }
+            output.extend_from_slice(&data);
+        }
+    }
+    parse_screen_context(&output)
+}
+
+/// Run `capture` with a context read requested alongside it. `open` is polled
+/// after `capture`, so its request goes out second, and starts the read on the
+/// TV; `read` turns what it opened into the rest of the read, returned
+/// unfinished. Opening is bounded by `CONTEXT_TIMEOUT` from this call. A
+/// failed capture returns at once and drops the read.
+async fn pair_with_context<T, C>(
+    capture: impl Future<Output = Result<T, CaptureError>>,
+    open: impl Future<Output = Option<C>>,
+    read: impl FnOnce(C) -> ContextRead,
+) -> Result<(T, ContextRead), CaptureError> {
+    let open = tokio::time::timeout_at(tokio::time::Instant::now() + CONTEXT_TIMEOUT, open);
+    tokio::pin!(capture, open);
+    let mut opened = None;
+    let image = loop {
+        tokio::select! {
+            biased;
+            captured = &mut capture => break captured?,
+            result = &mut open, if opened.is_none() => opened = Some(result),
+        }
+    };
+    let opened = match opened {
+        Some(result) => result,
+        None => open.await,
+    };
+    let read = match opened {
+        Ok(Some(started)) => read(started),
+        Ok(None) => unknown_context(),
+        // Still opening at the bound, which the caller's own bound shares:
+        // report the read as late rather than as refused.
+        Err(_) => Box::pin(std::future::pending()),
+    };
+    Ok((image, read))
 }
 
 async fn measure_capture_stage<T, F>(
@@ -539,6 +617,11 @@ trait CaptureConnection: Sized {
     ) -> impl Future<Output = Result<CapturedImage, CaptureError>> + Send {
         self.capture()
     }
+    fn capture_paired(
+        &mut self,
+        operation: Operation,
+        metrics: &Metrics,
+    ) -> impl Future<Output = Result<(CapturedImage, ContextRead), CaptureError>> + Send;
     fn close(self) -> impl Future<Output = Result<(), CaptureError>> + Send;
 }
 
@@ -555,6 +638,13 @@ impl CaptureConnection for CaptureSession {
         metrics: &Metrics,
     ) -> Result<CapturedImage, CaptureError> {
         CaptureSession::capture_with_metrics(self, operation, metrics).await
+    }
+    async fn capture_paired(
+        &mut self,
+        operation: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), CaptureError> {
+        CaptureSession::capture_paired(self, operation, metrics).await
     }
     async fn close(self) -> Result<(), CaptureError> {
         CaptureSession::close(self)
@@ -603,6 +693,27 @@ impl<C: CaptureConnection> Recovery<C> {
         &mut self,
         metrics: Option<(&Metrics, Operation)>,
     ) -> Result<CapturedImage, CaptureError> {
+        self.attempt(metrics, false).await.map(|(image, _)| image)
+    }
+
+    /// Capture with a context read from the same connection attempt as the
+    /// frame, so a recovered capture never carries a read started on the
+    /// connection it replaced.
+    async fn capture_paired(
+        &mut self,
+        operation: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), CaptureError> {
+        self.attempt(Some((metrics, operation)), true)
+            .await
+            .map(|(image, read)| (image, read.unwrap_or_else(unknown_context)))
+    }
+
+    async fn attempt(
+        &mut self,
+        metrics: Option<(&Metrics, Operation)>,
+        paired: bool,
+    ) -> Result<(CapturedImage, Option<ContextRead>), CaptureError> {
         // A call may replace one failed connection, but never replay an action.
         let mut recovered = false;
         for attempt in 0..2 {
@@ -639,17 +750,22 @@ impl<C: CaptureConnection> Recovery<C> {
                     CaptureState::Disconnected => unreachable!(),
                 };
             let mut connection = connection;
-            let captured = match metrics {
-                Some((metrics, operation)) => {
-                    connection.capture_with_metrics(operation, metrics).await
-                }
-                None => connection.capture().await,
+            let captured = match (metrics, paired) {
+                (Some((metrics, operation)), true) => connection
+                    .capture_paired(operation, metrics)
+                    .await
+                    .map(|(image, read)| (image, Some(read))),
+                (Some((metrics, operation)), false) => connection
+                    .capture_with_metrics(operation, metrics)
+                    .await
+                    .map(|image| (image, None)),
+                (None, _) => connection.capture().await.map(|image| (image, None)),
             };
             match captured {
-                Ok(mut image) => {
+                Ok((mut image, read)) => {
                     self.state = CaptureState::Connected(connection);
                     image.recovered = recovered;
-                    return Ok(image);
+                    return Ok((image, read));
                 }
                 Err(error) if error.cleanup_unconfirmed() => {
                     // Closing SSH does not prove the remote capture command cleaned up.
@@ -710,6 +826,15 @@ impl RecoveringCapture {
     ) -> Result<CapturedImage, CaptureError> {
         self.0.capture_inner(Some((metrics, operation))).await
     }
+    /// Capture with a context read started alongside, on its own channel of
+    /// the same connection.
+    pub async fn capture_paired(
+        &mut self,
+        operation: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), CaptureError> {
+        self.0.capture_paired(operation, metrics).await
+    }
     pub async fn recording_channel(&self) -> Result<russh::Channel<client::Msg>, TvError> {
         let CaptureState::Connected(session) = &self.0.state else {
             return Err("SSH capture is unavailable".into());
@@ -718,31 +843,6 @@ impl RecoveringCapture {
             .await
             .map_err(|_| TvError::timeout("Opening the recording channel timed out"))?
             .map_err(|_| "Could not open the recording channel".into())
-    }
-
-    /// Ask the TV what is in front, on a channel of its own. Never touches
-    /// capture state: a failure here leaves capture and its recovery as they
-    /// were, and the caller bounds the wait.
-    pub async fn screen_context(&self) -> ScreenContext {
-        let CaptureState::Connected(session) = &self.0.state else {
-            return ScreenContext::default();
-        };
-        let Ok(mut channel) = session.0.channel_open_session().await else {
-            return ScreenContext::default();
-        };
-        if channel.exec(true, CONTEXT).await.is_err() {
-            return ScreenContext::default();
-        }
-        let mut output = Vec::new();
-        while let Some(message) = channel.wait().await {
-            if let ChannelMsg::Data { data } = message {
-                if output.len().saturating_add(data.len()) > MAX_CONTEXT {
-                    return ScreenContext::default();
-                }
-                output.extend_from_slice(&data);
-            }
-        }
-        parse_screen_context(&output)
     }
 
     pub async fn close(&mut self) -> Result<(), CaptureError> {
