@@ -57,6 +57,27 @@ impl CaptureConnection for FakeConnection {
             CaptureStep::Pending => std::future::pending().await,
         }
     }
+    async fn capture_paired(
+        &mut self,
+        _: Operation,
+        _: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), CaptureError> {
+        // Name the read after the connection it ran on.
+        let connection = self
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| **call == "connect")
+            .count();
+        let image = self.capture().await?;
+        let context = ScreenContext {
+            foreground_app: Some(format!("connection-{connection}")),
+            power_state: None,
+        };
+        Ok((image, Box::pin(std::future::ready(context))))
+    }
     async fn close(self) -> Result<(), CaptureError> {
         let step = {
             let mut state = self.0.lock().unwrap();
@@ -577,5 +598,141 @@ fn unusable_getter_output_reports_nothing() {
         long.as_bytes(),
     ] {
         assert_eq!(parse_screen_context(output), ScreenContext::default());
+    }
+}
+
+#[tokio::test]
+async fn recovered_capture_pairs_its_read_with_the_replacement_connection() {
+    let (mut recovery, script) = fake(
+        vec![
+            CaptureStep::Error(CaptureError::ChannelOpen),
+            CaptureStep::Frame,
+        ],
+        vec![],
+    )
+    .await;
+    let metrics = Metrics::default();
+    let (frame, read) = recovery
+        .capture_paired(Operation::Observe, &metrics)
+        .await
+        .unwrap();
+    assert!(frame.recovered);
+    assert_eq!(read.await.foreground_app.as_deref(), Some("connection-2"));
+    recovery.close().await.unwrap();
+    assert_eq!(
+        script.lock().unwrap().calls,
+        ["connect", "capture", "close", "connect", "capture", "close"]
+    );
+}
+
+mod pairing {
+    use super::*;
+    use crate::session::CONTEXT_TIMEOUT;
+    use std::task::{Context, Poll, Waker};
+    use tokio::time::{Instant, sleep};
+
+    fn reported(name: &'static str) -> impl FnOnce(&'static str) -> ContextRead {
+        move |_| {
+            Box::pin(std::future::ready(ScreenContext {
+                foreground_app: Some(name.into()),
+                power_state: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_request_goes_out_before_the_read() {
+        // Repeated so that random polling order would fail all but certainly.
+        for _ in 0..32 {
+            let order = Mutex::new(Vec::new());
+            let (value, read) = pair_with_context(
+                async {
+                    order.lock().unwrap().push("capture");
+                    // Still transferring when the read is requested.
+                    tokio::task::yield_now().await;
+                    Ok(1)
+                },
+                async {
+                    order.lock().unwrap().push("read");
+                    Some("opened")
+                },
+                reported("app"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, 1);
+            assert_eq!(*order.lock().unwrap(), ["capture", "read"]);
+            assert_eq!(read.await.foreground_app.as_deref(), Some("app"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_overlaps_the_capture_and_a_slow_open_is_waited_for_within_the_bound() {
+        let started = Instant::now();
+        let (_, read) = pair_with_context(
+            async {
+                sleep(Duration::from_millis(200)).await;
+                Ok(())
+            },
+            async {
+                sleep(Duration::from_millis(50)).await;
+                Some("opened")
+            },
+            reported("app"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(200));
+        assert_eq!(read.await.foreground_app.as_deref(), Some("app"));
+
+        let started = Instant::now();
+        let (_, read) = pair_with_context(
+            async { Ok(()) },
+            async {
+                sleep(Duration::from_millis(300)).await;
+                Some("opened")
+            },
+            reported("late"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+        assert_eq!(read.await.foreground_app.as_deref(), Some("late"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_open_reports_nothing_and_a_hung_open_stops_at_the_bound() {
+        let (_, read) = pair_with_context(async { Ok(()) }, async { None }, reported("unused"))
+            .await
+            .unwrap();
+        assert_eq!(read.await, ScreenContext::default());
+
+        let started = Instant::now();
+        let (_, mut read) = pair_with_context(
+            async { Ok(()) },
+            std::future::pending::<Option<&'static str>>(),
+            reported("unused"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), CONTEXT_TIMEOUT);
+        // Left unanswered so the session's own bound reports a timeout.
+        assert_eq!(
+            read.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_capture_returns_at_once_without_waiting_for_the_read() {
+        let started = Instant::now();
+        let result = pair_with_context(
+            async { Err::<(), _>(CaptureError::InvalidImage) },
+            std::future::pending::<Option<&'static str>>(),
+            reported("unused"),
+        )
+        .await;
+        assert!(matches!(result, Err(CaptureError::InvalidImage)));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

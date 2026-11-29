@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use webos_mcp::{
     capture::CapturedImage,
     error::TvError,
-    metrics::Metrics,
-    session::{Action, Device, ScreenContext},
+    metrics::{Metrics, Operation},
+    session::{Action, ContextRead, Device, ScreenContext},
 };
 
 /// Launching this app makes the next capture fail.
@@ -139,18 +139,28 @@ impl Device for SimulatedTv {
         Ok(image)
     }
 
-    async fn context(&mut self) -> ScreenContext {
+    async fn capture_with_context(
+        &mut self,
+        op: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), TvError> {
+        // The report is taken as the capture starts, as the live device
+        // requests its read with the capture.
         let (hang, app) = {
             let tv = self.0.lock().unwrap();
             (tv.app == HANG_CONTEXT, tv.app.clone())
         };
-        if hang {
-            std::future::pending::<()>().await;
-        }
-        ScreenContext {
-            power_state: (app != NO_POWER_STATE).then(|| "Active".into()),
-            foreground_app: Some(if app.is_empty() { HOME_APP.into() } else { app }),
-        }
+        let read: ContextRead = Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            ScreenContext {
+                power_state: (app != NO_POWER_STATE).then(|| "Active".into()),
+                foreground_app: Some(if app.is_empty() { HOME_APP.into() } else { app }),
+            }
+        });
+        let image = self.capture_with_metrics(op, metrics).await?;
+        Ok((image, read))
     }
 
     async fn close(&mut self) -> Result<(), TvError> {

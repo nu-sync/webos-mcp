@@ -44,6 +44,8 @@ use std::{collections::VecDeque, sync::Mutex as StdMutex};
 
 enum CaptureStep {
     Frame(u8),
+    /// A frame that takes this long to capture.
+    Slow(Duration, u8),
     Recovered(u8),
     Black,
     Error,
@@ -56,13 +58,20 @@ enum IoStep {
 }
 enum ContextStep {
     Reported(ScreenContext),
+    /// A report that arrives this long after its capture started.
+    Slow(Duration, ScreenContext),
     Pending,
 }
 #[derive(Default)]
 struct Script {
     captures: VecDeque<CaptureStep>,
-    /// When empty, the device reports nothing, as one without the getters does.
+    /// One per capture, popped as the capture starts. When empty, the device
+    /// reports nothing, as one without the getters does.
     contexts: VecDeque<ContextStep>,
+    /// Context reads started, held now, and held at once at most.
+    reads_started: usize,
+    reads_open: usize,
+    max_reads_open: usize,
     sends: VecDeque<IoStep>,
     probes: VecDeque<IoStep>,
     closes: VecDeque<IoStep>,
@@ -119,6 +128,10 @@ impl Device for FakeDevice {
         self.capture_started.notify_one();
         match step {
             CaptureStep::Frame(value) => Ok(frame(value, false)),
+            CaptureStep::Slow(duration, value) => {
+                tokio::time::sleep(duration).await;
+                Ok(frame(value, false))
+            }
             CaptureStep::Recovered(value) => {
                 let mut image = frame(value, false);
                 image.recovered = true;
@@ -129,13 +142,39 @@ impl Device for FakeDevice {
             CaptureStep::Pending => std::future::pending().await,
         }
     }
-    async fn context(&mut self) -> ScreenContext {
+    async fn capture_with_context(
+        &mut self,
+        op: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), TvError> {
+        // The read's clock starts with the capture, as on the live device,
+        // and it is held until the session awaits or drops it.
         let step = self.script.lock().unwrap().contexts.pop_front();
-        match step {
-            Some(ContextStep::Reported(context)) => context,
-            Some(ContextStep::Pending) => std::future::pending().await,
-            None => ScreenContext::default(),
-        }
+        let held = HeldRead::start(&self.script);
+        let read: ContextRead = match step {
+            Some(ContextStep::Reported(context)) => Box::pin(async move {
+                let _held = held;
+                context
+            }),
+            Some(ContextStep::Slow(duration, context)) => {
+                let arrives = tokio::time::sleep(duration);
+                Box::pin(async move {
+                    let _held = held;
+                    arrives.await;
+                    context
+                })
+            }
+            Some(ContextStep::Pending) => Box::pin(async move {
+                let _held = held;
+                std::future::pending().await
+            }),
+            None => Box::pin(async move {
+                let _held = held;
+                ScreenContext::default()
+            }),
+        };
+        let image = self.capture_with_metrics(op, metrics).await?;
+        Ok((image, read))
     }
     async fn close(&mut self) -> Result<(), TvError> {
         let step = {
@@ -155,6 +194,22 @@ impl Device for FakeDevice {
             IoStep::Error => Err("cleanup unconfirmed".into()),
             IoStep::Pending => std::future::pending().await,
         }
+    }
+}
+/// Counts a context read from its start until it finishes or is dropped.
+struct HeldRead(Arc<StdMutex<Script>>);
+impl HeldRead {
+    fn start(script: &Arc<StdMutex<Script>>) -> Self {
+        let mut state = script.lock().unwrap();
+        state.reads_started += 1;
+        state.reads_open += 1;
+        state.max_reads_open = state.max_reads_open.max(state.reads_open);
+        Self(script.clone())
+    }
+}
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().reads_open -= 1;
     }
 }
 fn frame(value: u8, all_black: bool) -> CapturedImage {
@@ -1003,4 +1058,195 @@ async fn cancelling_during_a_context_read_leaves_no_usable_observation() {
         "Observe the TV before an action"
     );
     assert!(f.script.lock().unwrap().buttons.is_empty());
+}
+
+fn app(name: &str) -> ScreenContext {
+    ScreenContext {
+        foreground_app: Some(name.into()),
+        power_state: Some("Active".into()),
+    }
+}
+
+fn reads(f: &Fixture) -> (usize, usize, usize) {
+    let script = f.script.lock().unwrap();
+    (
+        script.reads_started,
+        script.reads_open,
+        script.max_reads_open,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn context_read_runs_alongside_the_capture_instead_of_after_it() {
+    let f = fixture(vec![CaptureStep::Slow(Duration::from_millis(200), 1)]);
+    f.script
+        .lock()
+        .unwrap()
+        .contexts
+        .push_back(ContextStep::Slow(Duration::from_millis(100), hdmi()));
+    let started = tokio::time::Instant::now();
+    let observation = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    // Sequential reading would take 300 ms.
+    assert_eq!(started.elapsed(), Duration::from_millis(200));
+    assert_eq!(observation.context, hdmi());
+    assert_eq!(context_outcomes(&f, Operation::Observe), (1, 0, 0));
+    assert_eq!(reads(&f), (1, 0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_context_read_is_bounded_from_the_start_of_its_capture() {
+    let f = fixture(vec![
+        CaptureStep::Slow(Duration::from_millis(500), 1),
+        CaptureStep::Slow(Duration::from_millis(500), 2),
+        CaptureStep::Slow(Duration::from_secs(3), 3),
+    ]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Pending,
+        ContextStep::Slow(Duration::from_millis(1800), hdmi()),
+        ContextStep::Slow(Duration::from_millis(100), app("example.app")),
+    ]);
+    // A read that never answers costs the bound, counted from the capture
+    // request, not the bound on top of the capture.
+    let started = tokio::time::Instant::now();
+    let unanswered = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(started.elapsed(), CONTEXT_TIMEOUT);
+    assert_eq!(unanswered.context, ScreenContext::default());
+    assert_eq!(unanswered.image.bytes, [1]);
+    // A read that answers inside the bound is waited for.
+    let started = tokio::time::Instant::now();
+    let late = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(1800));
+    assert_eq!(late.context, hdmi());
+    // A read that finished during a capture longer than the bound is kept.
+    let started = tokio::time::Instant::now();
+    let long = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+    assert_eq!(long.context, app("example.app"));
+    assert_eq!(context_outcomes(&f, Operation::Observe), (2, 0, 1));
+    assert_eq!(reads(&f), (3, 0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_capture_drops_its_read_and_a_failed_read_keeps_the_frame() {
+    let f = fixture(vec![CaptureStep::Error, CaptureStep::Frame(1)]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(hdmi()),
+        ContextStep::Reported(ScreenContext::default()),
+    ]);
+    assert_eq!(
+        f.owner
+            .observe(ObserveOptions::default())
+            .await
+            .err()
+            .unwrap(),
+        "capture failed"
+    );
+    // No frame, so no read is reported or measured for it.
+    assert_eq!(context_outcomes(&f, Operation::Observe), (0, 0, 0));
+    assert_eq!(reads(&f), (1, 0, 1));
+    let observation = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(observation.image.bytes, [1]);
+    assert_eq!(observation.context, ScreenContext::default());
+    assert_eq!(context_outcomes(&f, Operation::Observe), (0, 1, 0));
+    let report = f.owner.act(right(), &observation.id, None).await.unwrap();
+    assert_eq!(report.delivery, Delivery::Sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_observation_reports_the_read_paired_with_its_returned_frame() {
+    let f = fixture(vec![
+        CaptureStep::Frame(1),
+        CaptureStep::Frame(1),
+        CaptureStep::Frame(1),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(2),
+    ]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(app("first")),
+        // Earlier samples' reads are dropped, even one that would never end.
+        ContextStep::Pending,
+        ContextStep::Reported(app("second")),
+        ContextStep::Reported(app("changed")),
+        ContextStep::Reported(app("a")),
+        ContextStep::Reported(app("b")),
+        ContextStep::Reported(app("c")),
+        ContextStep::Reported(app("fourth")),
+    ]);
+    f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let options = ObserveOptions {
+        change_timeout: Duration::from_secs(5),
+        ..ObserveOptions::default()
+    };
+    let started = tokio::time::Instant::now();
+    let changed = f.owner.observe(options).await.unwrap();
+    assert_eq!(changed.samples, 3);
+    assert_eq!(changed.image.bytes, [2]);
+    assert_eq!(changed.context, app("changed"));
+    // Two 150 ms gaps; the dropped, unanswered read added nothing.
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    let unchanged = f.owner.observe(options).await.unwrap();
+    assert_eq!(unchanged.samples, 4);
+    assert_eq!(unchanged.visual_change, VisualChange::Unchanged);
+    assert_eq!(unchanged.context, app("fourth"));
+    // One read per capture, never two held at once, one kept per observation.
+    assert_eq!(reads(&f), (8, 0, 1));
+    assert_eq!(context_outcomes(&f, Operation::Observe), (3, 0, 0));
+}
+
+// Real time: the change window is measured on the system clock.
+#[tokio::test]
+async fn change_window_ending_after_a_gap_keeps_that_samples_read() {
+    let f = fixture(vec![CaptureStep::Frame(1), CaptureStep::Frame(1)]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(app("before")),
+        ContextStep::Slow(Duration::from_millis(20), app("sampled")),
+    ]);
+    f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let started = Instant::now();
+    let observation = f
+        .owner
+        .observe(ObserveOptions {
+            change_timeout: Duration::from_millis(50),
+            ..ObserveOptions::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(observation.samples, 1);
+    assert_eq!(observation.context, app("sampled"));
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert_eq!(reads(&f), (2, 0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_sample_bounds_its_own_read_from_its_own_capture() {
+    let f = fixture(vec![
+        CaptureStep::Frame(1),
+        CaptureStep::Slow(Duration::from_secs(1), 1),
+        CaptureStep::Slow(Duration::from_millis(500), 2),
+    ]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(app("before")),
+        ContextStep::Reported(app("dropped")),
+        ContextStep::Slow(Duration::from_millis(1800), app("paired")),
+    ]);
+    f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let observation = f
+        .owner
+        .observe(ObserveOptions {
+            change_timeout: Duration::from_secs(5),
+            ..ObserveOptions::default()
+        })
+        .await
+        .unwrap();
+    // The second sample starts at 1.15 s, so its read answers at 2.95 s:
+    // past two seconds from the first capture, inside two from its own.
+    assert_eq!(observation.samples, 2);
+    assert_eq!(started.elapsed(), Duration::from_millis(2950));
+    assert_eq!(observation.context, app("paired"));
+    assert_eq!(context_outcomes(&f, Operation::Observe), (2, 0, 0));
+    assert_eq!(reads(&f), (3, 0, 1));
 }

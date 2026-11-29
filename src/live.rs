@@ -6,7 +6,7 @@ use webos_mcp::{
     error::{TvError, outcome},
     metrics::{Metrics, Operation, Outcome, Stage},
     record::{Job, Report as RecordingReport, Request as RecordingRequest},
-    session::{Action, Device, ScreenContext},
+    session::{Action, ContextRead, Device},
     transport::{self, AuthenticatedSocket},
 };
 
@@ -144,15 +144,22 @@ impl Device for LiveDevice {
             .await
             .map_err(TvError::from)
     }
-    async fn context(&mut self) -> ScreenContext {
+    async fn capture_with_context(
+        &mut self,
+        op: Operation,
+        metrics: &Metrics,
+    ) -> Result<(CapturedImage, ContextRead), TvError> {
         // Read over the SSH capture connection, not the control socket: the
         // pairing manifest is not expected to cover these getters there
         // (untested), and a late reply on that socket could be mistaken for
-        // the answer to a later launch.
-        match &self.capture {
-            Some(capture) => capture.screen_context().await,
-            None => ScreenContext::default(),
-        }
+        // the answer to a later launch. The read must start inside the
+        // capture, which owns the connection while it runs.
+        self.capture
+            .as_mut()
+            .ok_or("Visual capture is unavailable")?
+            .capture_paired(op, metrics)
+            .await
+            .map_err(TvError::from)
     }
     async fn record(
         &mut self,
