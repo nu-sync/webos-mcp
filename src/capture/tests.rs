@@ -512,3 +512,70 @@ fn capture_timeout_is_typed_as_a_timeout_outcome() {
         CaptureError::Timeout.message()
     );
 }
+
+#[test]
+fn screen_context_is_read_from_getter_replies_in_either_order() {
+    use crate::session::ScreenContext;
+    let app = br#"{"appId":"com.webos.app.hdmi1","returnValue":true,"windowId":"","processId":""}"#;
+    let power = br#"{"returnValue":true,"state":"Screen Saver"}"#;
+    let both = ScreenContext {
+        foreground_app: Some("com.webos.app.hdmi1".into()),
+        power_state: Some("Screen Saver".into()),
+    };
+    assert_eq!(
+        parse_screen_context(&[&app[..], b"\n", &power[..], b"\n"].concat()),
+        both
+    );
+    assert_eq!(
+        parse_screen_context(&[&power[..], b"\n", &app[..]].concat()),
+        both
+    );
+    // One getter failing leaves the other's answer in place.
+    let refused = br#"{"returnValue":false,"errorCode":-1,"errorText":"Denied method call"}"#;
+    assert_eq!(
+        parse_screen_context(&[&refused[..], b"\n", &power[..]].concat()),
+        ScreenContext {
+            foreground_app: None,
+            power_state: Some("Screen Saver".into()),
+        }
+    );
+}
+
+/// The two replies as one webOS TV printed them for the same command over SSH:
+/// the power reply first, spaced, and the app reply with a field the parser
+/// does not use. Read once by hand; see docs/verification.md.
+#[test]
+fn screen_context_is_read_from_replies_shaped_like_a_real_tv() {
+    use crate::session::ScreenContext;
+    let output = concat!(
+        r#"{ "state": "Screen Saver", "returnValue": true }"#,
+        "\n",
+        r#"{"returnValue":true,"appId":"com.webos.app.home","appCategory":["home"],"processId":"","windowId":""}"#,
+        "\n",
+    );
+    assert_eq!(
+        parse_screen_context(output.as_bytes()),
+        ScreenContext {
+            foreground_app: Some("com.webos.app.home".into()),
+            power_state: Some("Screen Saver".into()),
+        }
+    );
+}
+
+#[test]
+fn unusable_getter_output_reports_nothing() {
+    use crate::session::ScreenContext;
+    let long = format!(r#"{{"returnValue":true,"appId":"{}"}}"#, "a".repeat(129));
+    for output in [
+        &b""[..],
+        b"not json\n",
+        br#"{"appId":"example.app"}"#,
+        br#"{"returnValue":false,"state":"Active"}"#,
+        br#"{"returnValue":true,"appId":""}"#,
+        br#"{"returnValue":true,"appId":7}"#,
+        br#"{"returnValue":true,"state":"Act\u0007ive"}"#,
+        long.as_bytes(),
+    ] {
+        assert_eq!(parse_screen_context(output), ScreenContext::default());
+    }
+}

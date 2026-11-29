@@ -6,7 +6,7 @@ use webos_mcp::{
     error::{TvError, outcome},
     metrics::{Metrics, Operation, Outcome, Stage},
     record::{Job, Report as RecordingReport, Request as RecordingRequest},
-    session::{Action, Device},
+    session::{Action, Device, ScreenContext},
     transport::{self, AuthenticatedSocket},
 };
 
@@ -143,6 +143,16 @@ impl Device for LiveDevice {
             .capture_with_metrics(op, metrics)
             .await
             .map_err(TvError::from)
+    }
+    async fn context(&mut self) -> ScreenContext {
+        // Read over the SSH capture connection, not the control socket: the
+        // pairing manifest is not expected to cover these getters there
+        // (untested), and a late reply on that socket could be mistaken for
+        // the answer to a later launch.
+        match &self.capture {
+            Some(capture) => capture.screen_context().await,
+            None => ScreenContext::default(),
+        }
     }
     async fn record(
         &mut self,

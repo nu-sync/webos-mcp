@@ -11,10 +11,11 @@ Let an AI agent see and navigate your LG webOS TV.
 | Tool | Purpose |
 | --- | --- |
 | `tv_connect` | Open a session with the paired TV and report whether screenshots are available. |
-| `tv_observe` | Take a fresh screenshot and return an `observation_id` for the next action. |
+| `tv_observe` | Take a fresh screenshot and return an `observation_id` for the next action, with the TV's `foreground_app` and `power_state`. |
 | `tv_press` | Press a remote button: `UP`, `DOWN`, `LEFT`, `RIGHT`, `ENTER`, `BACK`, or `HOME`. |
 | `tv_launch` | Launch an app by its app ID. |
 | `tv_record_clip` | Start, check, or stop a short silent screen recording and get a local MP4. |
+| `tv_acknowledge_delivery` | Clear the block left by a button whose delivery could not be confirmed, after a fresh look at the TV. Never resends it. |
 | `tv_disconnect` | Close the session and confirm cleanup. |
 | `tv_metrics` | Report local timing and outcome counts for the tools above. |
 
@@ -102,9 +103,11 @@ For example, `tv_press` with `{ "button": "RIGHT", "observation_id": "<latest ID
 
 Keep one server process and one session open while navigating.
 
+Every observation, including the one attached to an action, also reports `foreground_app` (the webOS app ID in front, such as `com.webos.app.hdmi1`) and `power_state` (such as `Active` or `Screen Saver`). HDMI inputs and protected video capture as black, so when `all_black` is true, read `foreground_app` before concluding which app is showing. Either field is `null` when the TV did not report it or did not answer within two seconds; the screenshot and ID are still valid. They are read over the SSH capture connection and are the TV's own report, not proof of what the panel shows.
+
 ## From a terminal
 
-The same six tools run from the command line, through the same handlers the MCP server uses. This is for trying things out and for end-to-end tests; the safety rules below apply unchanged.
+The same tools run from the command line, through the same handlers the MCP server uses. This is for trying things out and for end-to-end tests; the safety rules below apply unchanged.
 
 ```sh
 webos-mcp session --image-dir ./shots \
@@ -129,7 +132,7 @@ Two differences from MCP remain: a malformed call is rejected by the argument pa
 A TV is a shared screen, and a repeated button press can do the wrong thing. The server is strict about this:
 
 - **Look before you act.** Every action needs the ID from the latest screenshot. An old ID is rejected before anything is sent.
-- **No automatic retries.** If the server cannot tell whether a button press reached the TV, it blocks further actions, even after reconnecting, rather than risk sending it twice. Only you can lift that block: look at the TV, then run `webos-mcp acknowledge-delivery` in a terminal. An agent cannot do this through MCP.
+- **No automatic retries.** If the server cannot tell whether a button press reached the TV, it blocks further actions, even after reconnecting, rather than risk sending it twice. An agent can lift that block with `tv_acknowledge_delivery`, but only with the ID of a screenshot it took in the same session while blocked, and only once 30 seconds have passed since the button was sent. The button is never resent, and a new screenshot is required before the next action. You can also lift it yourself at any time: look at the TV, then run `webos-mcp acknowledge-delivery` in a terminal with no session connected.
 - **Sent is not the same as applied.** `delivery: sent` means the message left your computer. Check the screenshot to see what the TV did.
 - **A failed screenshot never returns an old image.** If the screenshot after an action fails, do not repeat the action; call `tv_observe`.
 - **A new screenshot does not mean the screen has settled.** `ui_settled` is always `unknown`.
@@ -186,6 +189,22 @@ cargo test --release --test live_connect_stages -- --ignored --nocapture
 ```
 
 `live_observe` is also read-only: it captures screenshots into `WEBOS_MCP_EVIDENCE_DIR` without pressing anything, and can alternate with another server binary named by `WEBOS_MCP_BASELINE_BIN` for `WEBOS_MCP_OBSERVE_ROUNDS` rounds.
+
+### Investigating a connection timeout
+
+On a rooted Linux TV with Python 3 and trusted root SSH access, run the following **before** the connection attempt. It starts a bounded TV-side capture, then runs a read-only CLI connect, metrics, and disconnect session. Use the current release binary, not an older installed copy.
+
+```sh
+mkdir -p -m 700 ~/private-webos-evidence
+python3 scripts/trace-connect.py --evidence-dir ~/private-webos-evidence \
+  --ssh root@TV_ADDRESS --interface tailscale0 --binary target/release/webos-mcp
+```
+
+Pass `--identity PATH` and repeat `--ssh-option KEY=VALUE` if needed for the existing trusted SSH configuration. The command prints the private run directory. `session.jsonl` contains the tool results and stage metrics; `tv-tcp.jsonl` contains timestamps, directions, ports, TCP flags, sequence numbers, and payload lengths for port 3001, but no packet payloads or IP addresses. The capture includes other port-3001 connections on that interface during the run. Treat the evidence as private. A nonzero exit or an error file means the trace may be incomplete; the remote capture ends after 30 seconds even if SSH disconnects.
+
+This captures a dedicated CLI attempt, not arbitrary MCP calls. It can show whether handshake bytes reached or left the TV, but cannot prove they reached the Mac; a simultaneous Mac-side packet capture requires packet-capture permission. An unsuccessful SSH setup, an offline TV, or traffic using another interface will leave that side unobserved.
+
+For normal MCP use, `scripts/mcp-trace.py` is an opt-in stdio wrapper around the server. It uses the same `--evidence-dir`, `--ssh`, `--ssh-option`, `--identity`, `--interface`, and `--binary` arguments. While the server runs, the wrapper keeps up to 2,048 TV-side packet headers in memory and saves them with a timestamp and capture status only when a `tv_connect` response reports a TLS handshake timeout. It reconnects its SSH capture when it ends and does not delay or retry TV calls. If capture is unavailable or not ready, the event records that limitation; an empty trace does not prove that no packets arrived. The SSH connection itself can affect network idle behavior. The wrapper requires Python 3 and Unix signal support. Configure your MCP client to start the wrapper in place of the server and restart that client to apply the change.
 
 More reading:
 

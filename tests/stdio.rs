@@ -29,6 +29,7 @@ async fn mcp_client_exercises_validation_and_metrics_without_a_tv()
     assert_eq!(
         names,
         BTreeSet::from([
+            "tv_acknowledge_delivery",
             "tv_connect",
             "tv_disconnect",
             "tv_launch",

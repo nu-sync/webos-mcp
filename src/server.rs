@@ -141,6 +141,16 @@ pub struct LaunchParams {
     pub change_timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeParams {
+    #[arg(
+        long,
+        help = "ID from an observation that reported delivery_unresolved"
+    )]
+    pub observation_id: String,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveParams {
@@ -261,6 +271,8 @@ fn observation_content(observation: Observation) -> (Value, Image) {
         "observation_id": observation.id,
         "visual_change": observation.visual_change,
         "delivery_unresolved": observation.delivery_unresolved,
+        "foreground_app": observation.context.foreground_app,
+        "power_state": observation.context.power_state,
         "all_black": observation.image.all_black,
         "width": observation.image.width,
         "height": observation.image.height,
@@ -344,7 +356,7 @@ impl<D: Device + 'static> TvServer<D> {
     }
 
     #[tool(
-        description = "Capture a fresh TV image (JPEG by default) and observation ID, optionally waiting for pixel changes. A change or delay does not prove the UI settled."
+        description = "Capture a fresh TV image (JPEG by default) and observation ID, optionally waiting for pixel changes. Also reports foreground_app and power_state as the TV states them (null when unreadable); check them when the image is black, since HDMI inputs and protected video capture black. A change or delay does not prove the UI settled."
     )]
     pub async fn tv_observe(
         &self,
@@ -489,6 +501,22 @@ impl<D: Device + 'static> TvServer<D> {
         }
     }
 
+    #[tool(
+        description = "Clear the block left by an earlier action whose delivery could not be confirmed. First observe the TV in this session and judge its screen acceptable, then pass that observation ID. Refused until 30 seconds after the action was sent. Never resends the action; observe again before the next one."
+    )]
+    pub async fn tv_acknowledge_delivery(
+        &self,
+        Parameters(params): Parameters<AcknowledgeParams>,
+    ) -> CallToolResult {
+        let Some(acknowledged) = self
+            .unless_stopping(self.session.acknowledge(&params.observation_id))
+            .await
+        else {
+            return stopped();
+        };
+        message_result(acknowledged).0
+    }
+
     #[tool(description = "Close the TV session, reporting any unconfirmed cleanup.")]
     pub async fn tv_disconnect(&self) -> CallToolResult {
         let measurement = self.metrics.begin(Operation::Disconnect);
@@ -626,7 +654,7 @@ impl<D: Device + 'static> ServerHandler for TvServer<D> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Delivery, VisualChange};
+    use crate::session::{Delivery, ScreenContext, VisualChange};
 
     #[test]
     fn sent_action_with_failed_capture_preserves_delivery_and_returns_no_image() {
@@ -686,6 +714,10 @@ mod tests {
                 id: "synthetic-session-2".into(),
                 visual_change: VisualChange::Changed,
                 delivery_unresolved: false,
+                context: ScreenContext {
+                    foreground_app: Some("com.webos.app.hdmi1".into()),
+                    power_state: None,
+                },
                 samples: 2,
                 elapsed_ms: 300,
             }),
@@ -702,6 +734,8 @@ mod tests {
         assert_eq!(metadata["delivery"], "sent");
         assert_eq!(metadata["ui_settled"], "unknown");
         assert_eq!(metadata["capture_recovered"], true);
+        assert_eq!(metadata["foreground_app"], "com.webos.app.hdmi1");
+        assert_eq!(metadata["power_state"], Value::Null);
         assert_eq!(metadata["samples"], 2);
         assert_eq!(metadata["elapsed_ms"], 300);
     }

@@ -3,7 +3,7 @@
 use crate::{
     capture::CapturedImage,
     error::{TvError, outcome},
-    metrics::{Metrics, Operation, Stage},
+    metrics::{Metrics, Operation, Outcome, Stage},
     record::{Report as RecordingReport, Request as RecordingRequest},
 };
 use fs2::FileExt;
@@ -58,8 +58,30 @@ pub trait Device: Send {
     ) -> impl std::future::Future<Output = Result<RecordingReport, TvError>> + Send {
         async { Err("Recording backend is unavailable".into()) }
     }
+    /// Read what the TV reports about itself, to go with a frame. A field the
+    /// device cannot read is `None`; this never fails and must not send an
+    /// action or change what the TV shows. The session bounds it with
+    /// `CONTEXT_TIMEOUT`, so it may be dropped at any await point.
+    fn context(&mut self) -> impl std::future::Future<Output = ScreenContext> + Send {
+        async { ScreenContext::default() }
+    }
     fn close(&mut self) -> impl std::future::Future<Output = Result<(), TvError>> + Send;
 }
+
+/// What the TV says is in front, read alongside a frame. A black frame cannot
+/// tell an HDMI input or protected video from a blank app; this can. It is the
+/// TV's own report at about the time of capture, not proof of what the panel
+/// shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenContext {
+    /// The webOS app ID in the foreground, such as an HDMI input's.
+    pub foreground_app: Option<String>,
+    /// The TV's power state, such as `Active` or `Screen Saver`.
+    pub power_state: Option<String>,
+}
+/// Longest an observation waits for `Device::context` before reporting both
+/// fields as unknown.
+pub const CONTEXT_TIMEOUT: Duration = Duration::from_secs(2);
 
 type MakeDevice<D> = Arc<dyn Fn() -> D + Send + Sync>;
 
@@ -96,6 +118,9 @@ struct Connected<D> {
     baseline: Option<[u8; 32]>,
     healthy: bool,
     marker: PathBuf,
+    /// ID of this session's latest observation taken while delivery was
+    /// unresolved; the evidence `acknowledge` asks for.
+    uncertain_seen: Option<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum View {
@@ -141,6 +166,7 @@ pub struct Observation {
     pub id: String,
     pub visual_change: VisualChange,
     pub delivery_unresolved: bool,
+    pub context: ScreenContext,
     pub samples: u32,
     pub elapsed_ms: u64,
 }
@@ -156,7 +182,12 @@ pub struct ActionReport {
     pub observation: Option<Observation>,
     pub observation_error: Option<TvError>,
 }
-const UNRESOLVED: &str = "An earlier action has unresolved delivery; actions are blocked until the user checks the TV and runs `webos-mcp acknowledge-delivery`";
+const UNRESOLVED: &str = "An earlier action has unresolved delivery; actions are blocked. Observe the TV, then call tv_acknowledge_delivery with that observation ID if the screen is acceptable. The earlier action is never resent";
+/// How long after an unresolved send the session refuses to acknowledge it.
+/// An assumption, not a transport guarantee: a button written to a socket that
+/// timed out or closed is not expected to reach the TV this much later.
+pub const SETTLE: Duration = Duration::from_secs(30);
+const TOO_RECENT: &str = "The unresolved action is too recent to acknowledge. Wait until 30 seconds after it was sent, observe the TV again, then retry";
 
 pub(crate) fn observation_id() -> Result<String, &'static str> {
     let mut bytes = [0u8; 16];
@@ -247,6 +278,16 @@ fn write_marker(path: &Path, pending: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Time since the marker last changed, which for a pending marker is when its
+/// action was about to be sent. A timestamp in the future fails closed.
+fn marker_age(path: &Path) -> Result<Duration, &'static str> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .map_err(|_| "Local action state is unavailable")?
+        .elapsed()
+        .map_err(|_| "Local action state has a future timestamp")
+}
+
 fn unresolved(state_dir: &StateDir) -> Result<bool, &'static str> {
     load_or_migrate_marker(&state_dir.marker()?, || {
         if state_dir.0.is_some() {
@@ -282,11 +323,10 @@ fn load_or_migrate_marker(
 
 /// Clear the durable delivery guard after the user has checked the TV.
 ///
-/// This is the only path that clears an unresolved delivery, and it is never
-/// reachable from an MCP tool: the server cannot observe whether a late button
-/// could still arrive, so a person has to accept that risk explicitly. The
-/// caller must hold the session lock so no connected session is using the
-/// marker.
+/// This path needs no evidence: a person accepts the risk that a late button
+/// could still arrive. `SessionOwner::acknowledge` is the in-session path, which
+/// asks for a fresh look and a settle delay instead. The caller must hold the
+/// session lock so no connected session is using the marker.
 pub fn acknowledge_delivery(
     state_dir: &StateDir,
     _lock: &File,
@@ -382,6 +422,7 @@ impl<D: Device + 'static> SessionOwner<D> {
             baseline: None,
             healthy: true,
             marker,
+            uncertain_seen: None,
         }));
         let State::Closing(s) = &mut *state else {
             unreachable!()
@@ -389,7 +430,7 @@ impl<D: Device + 'static> SessionOwner<D> {
         let established = s.device.establish(&self.metrics).await;
         let has_capture = state.finish_setup(established).await?;
         Ok(if pending {
-            "Connected; an earlier action has unresolved delivery. Actions are blocked until the user checks the TV and runs `webos-mcp acknowledge-delivery` outside this session."
+            "Connected; an earlier action has unresolved delivery and actions are blocked. Observe the TV, then call tv_acknowledge_delivery with that observation ID if the screen is acceptable."
         } else if has_capture {
             "Connected; capture is configured. Observe before acting."
         } else {
@@ -494,9 +535,30 @@ impl<D: Device + 'static> SessionOwner<D> {
                 break (image, change);
             }
         };
+        // Best effort, after the frame it describes. A failed or slow read
+        // costs only these fields: the frame and its ID are still returned,
+        // and nothing here touches delivery state.
+        let measurement = metrics.stage(op, Stage::ContextRead);
+        let context = match tokio::time::timeout(CONTEXT_TIMEOUT, s.device.context()).await {
+            Ok(context) => {
+                let complete = context.foreground_app.is_some() && context.power_state.is_some();
+                measurement.finish(if complete {
+                    Outcome::Success
+                } else {
+                    Outcome::Failure
+                });
+                context
+            }
+            Err(_) => {
+                measurement.finish(Outcome::Timeout);
+                ScreenContext::default()
+            }
+        };
         let id = observation_id()?;
         s.baseline = Some(image.fingerprint);
-        if !uncertain {
+        if uncertain {
+            s.uncertain_seen = Some(id.clone());
+        } else {
             s.view = View::Fresh(id.clone());
         }
         Ok(Observation {
@@ -504,6 +566,7 @@ impl<D: Device + 'static> SessionOwner<D> {
             id,
             visual_change,
             delivery_unresolved: uncertain,
+            context,
             samples,
             elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         })
@@ -567,6 +630,7 @@ impl<D: Device + 'static> SessionOwner<D> {
             return Err(error.into());
         }
         s.view = View::Uncertain;
+        s.uncertain_seen = None;
         let measurement = self.metrics.stage(op, Stage::CommandDelivery);
         let sent = s.device.send(&action).await;
         measurement.finish(outcome(&sent));
@@ -600,6 +664,51 @@ impl<D: Device + 'static> SessionOwner<D> {
             observation,
             observation_error,
         })
+    }
+    /// Clear an unresolved delivery from inside the session, without resending.
+    ///
+    /// Requires what a careless caller cannot supply by accident: the ID of an
+    /// observation this session took while the delivery was unresolved, a
+    /// healthy connection, and `SETTLE` since the action was sent. Afterwards
+    /// the session needs a new observation before any action.
+    pub async fn acknowledge(&self, id: &str) -> Result<&'static str, TvError> {
+        let _request = self.requests.try_lock().map_err(|_| "TV session is busy")?;
+        let mut state = self.state.lock().await;
+        let s = match &mut *state {
+            State::Connected(s) => s,
+            State::Closing(_) => return Err(TvError::failure("TV cleanup is incomplete")),
+            State::Disconnected => return Err(TvError::failure("TV is disconnected")),
+        };
+        if s.view != View::Uncertain {
+            return Ok("No action delivery is unresolved; nothing was changed.");
+        }
+        if !s.healthy {
+            return Err(TvError::failure(
+                "TV connection is stale; disconnect, reconnect and observe again",
+            ));
+        }
+        match &s.uncertain_seen {
+            Some(seen) if seen == id => {}
+            Some(_) => {
+                return Err(TvError::failure(
+                    "Observation ID is stale; observe the TV again before acknowledging",
+                ));
+            }
+            None => {
+                return Err(TvError::failure(
+                    "Observe the TV in this session before acknowledging the unresolved action",
+                ));
+            }
+        }
+        if marker_age(&s.marker)? < SETTLE {
+            return Err(TvError::failure(TOO_RECENT));
+        }
+        write_marker(&s.marker, false)?;
+        s.view = View::NeedsObservation;
+        s.uncertain_seen = None;
+        Ok(
+            "Unresolved delivery acknowledged; the earlier action was not resent. Observe the TV before the next action.",
+        )
     }
     pub async fn record(&self, request: RecordingRequest) -> Result<RecordingReport, TvError> {
         let _request = self.requests.try_lock().map_err(|_| "TV session is busy")?;

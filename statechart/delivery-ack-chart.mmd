@@ -1,0 +1,37 @@
+---
+title: "Unresolved TV action: who may clear the block"
+---
+stateDiagram-v2
+  s0: Clear, disconnected
+  s1: Clear, screenshot needed
+  s2: Clear, fresh screenshot: may send
+  s3: Sending a button
+  s4: Blocked, disconnected, may still arrive
+  s5: Blocked, not inspected, still settling
+  s6: Blocked, disconnected, settled
+  s7: Blocked, settled, not yet inspected
+  s8: Blocked, inspected, still settling
+  s9: Blocked, inspected and settled: agent may clear
+  [*] --> s0
+  s0 --> s1: Connect
+  s1 --> s0: Disconnect or crash
+  s1 --> s2: Take screenshot
+  s2 --> s0: Disconnect or crash
+  s2 --> s3: Send button
+  s3 --> s1: Send completes
+  s3 --> s4: Disconnect or crash
+  s3 --> s5: Send times out
+  s4 --> s5: Connect
+  s4 --> s6: Settle window passes
+  s4 --> s0: Person clears block (CLI)
+  s5 --> s4: Disconnect or crash
+  s5 --> s7: Settle window passes
+  s5 --> s8: Inspect the blocked screen
+  s6 --> s7: Connect
+  s6 --> s0: Person clears block (CLI)
+  s7 --> s6: Disconnect or crash
+  s7 --> s9: Inspect the blocked screen
+  s8 --> s4: Disconnect or crash
+  s8 --> s9: Settle window passes
+  s9 --> s6: Disconnect or crash
+  s9 --> s1: Agent clears block (tv_acknowledge_delivery)

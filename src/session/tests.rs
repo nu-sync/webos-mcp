@@ -54,9 +54,15 @@ enum IoStep {
     Error,
     Pending,
 }
+enum ContextStep {
+    Reported(ScreenContext),
+    Pending,
+}
 #[derive(Default)]
 struct Script {
     captures: VecDeque<CaptureStep>,
+    /// When empty, the device reports nothing, as one without the getters does.
+    contexts: VecDeque<ContextStep>,
     sends: VecDeque<IoStep>,
     probes: VecDeque<IoStep>,
     closes: VecDeque<IoStep>,
@@ -123,6 +129,14 @@ impl Device for FakeDevice {
             CaptureStep::Pending => std::future::pending().await,
         }
     }
+    async fn context(&mut self) -> ScreenContext {
+        let step = self.script.lock().unwrap().contexts.pop_front();
+        match step {
+            Some(ContextStep::Reported(context)) => context,
+            Some(ContextStep::Pending) => std::future::pending().await,
+            None => ScreenContext::default(),
+        }
+    }
     async fn close(&mut self) -> Result<(), TvError> {
         let step = {
             let mut script = self.script.lock().unwrap();
@@ -184,6 +198,7 @@ fn fixture(captures: Vec<CaptureStep>) -> Fixture {
             baseline: None,
             healthy: true,
             marker: marker.clone(),
+            uncertain_seen: None,
         })))),
         metrics: Metrics::new(true),
         state_dir: StateDir::at(directory.path().to_owned()),
@@ -570,6 +585,7 @@ async fn previous_session_observation_cannot_authorize_an_action_after_reconnect
         baseline: None,
         healthy: true,
         marker: f.marker.clone(),
+        uncertain_seen: None,
     }));
     assert_eq!(
         f.owner.act(right(), &before.id, None).await.err().unwrap(),
@@ -730,4 +746,261 @@ fn only_an_explicit_confirmation_clears_unresolved_delivery() {
         acknowledge_marker(&path, false, || panic!("nothing to confirm")),
         Ok(Acknowledgement::NothingUnresolved)
     );
+}
+
+fn age_marker(path: &Path, age: Duration) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+async fn unresolved_fixture() -> Fixture {
+    let f = fixture(vec![
+        CaptureStep::Frame(1),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(3),
+        CaptureStep::Frame(4),
+    ]);
+    f.script.lock().unwrap().sends.push_back(IoStep::Error);
+    let before = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let report = f.owner.act(right(), &before.id, None).await.unwrap();
+    assert_eq!(report.delivery, Delivery::Unknown);
+    f
+}
+
+#[tokio::test]
+async fn acknowledgement_needs_this_sessions_look_and_the_settle_delay() {
+    let f = unresolved_fixture().await;
+    age_marker(&f.marker, SETTLE * 2);
+    assert_eq!(
+        f.owner.acknowledge("anything").await.err().unwrap(),
+        "Observe the TV in this session before acknowledging the unresolved action"
+    );
+    let first = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let second = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert!(second.delivery_unresolved);
+    assert_eq!(
+        f.owner.acknowledge(&first.id).await.err().unwrap(),
+        "Observation ID is stale; observe the TV again before acknowledging"
+    );
+    age_marker(&f.marker, Duration::ZERO);
+    assert_eq!(
+        f.owner.acknowledge(&second.id).await.err().unwrap(),
+        TOO_RECENT
+    );
+    assert_eq!(read_marker(&f.marker), Ok(Some(true)));
+    assert_eq!(
+        f.owner.act(right(), &second.id, None).await.err().unwrap(),
+        UNRESOLVED
+    );
+    assert_eq!(f.script.lock().unwrap().buttons, [("RIGHT".into(), 1)]);
+}
+
+#[tokio::test]
+async fn acknowledgement_clears_the_guard_without_resending_and_requires_a_new_look() {
+    let f = unresolved_fixture().await;
+    let seen = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    age_marker(&f.marker, SETTLE * 2);
+    assert!(
+        f.owner
+            .acknowledge(&seen.id)
+            .await
+            .unwrap()
+            .starts_with("Unresolved delivery acknowledged")
+    );
+    assert_eq!(read_marker(&f.marker), Ok(Some(false)));
+    assert_eq!(f.script.lock().unwrap().buttons, [("RIGHT".into(), 1)]);
+    assert_eq!(
+        f.owner.act(right(), &seen.id, None).await.err().unwrap(),
+        "Observe the TV before an action"
+    );
+    assert_eq!(
+        f.owner.acknowledge(&seen.id).await,
+        Ok("No action delivery is unresolved; nothing was changed.")
+    );
+    let fresh = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert!(!fresh.delivery_unresolved);
+    let report = f.owner.act(right(), &fresh.id, None).await.unwrap();
+    assert_eq!(report.delivery, Delivery::Sent);
+}
+
+#[tokio::test]
+async fn acknowledgement_refuses_a_stale_connection_and_a_future_timestamp() {
+    let f = unresolved_fixture().await;
+    let seen = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    File::options()
+        .write(true)
+        .open(&f.marker)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(
+        f.owner.acknowledge(&seen.id).await.err().unwrap(),
+        "Local action state has a future timestamp"
+    );
+    age_marker(&f.marker, SETTLE * 2);
+    if let State::Connected(s) = &mut *f.owner.state.lock().await {
+        s.healthy = false;
+    }
+    assert_eq!(
+        f.owner.acknowledge(&seen.id).await.err().unwrap(),
+        "TV connection is stale; disconnect, reconnect and observe again"
+    );
+    assert_eq!(read_marker(&f.marker), Ok(Some(true)));
+}
+
+fn hdmi() -> ScreenContext {
+    ScreenContext {
+        foreground_app: Some("com.webos.app.hdmi1".into()),
+        power_state: Some("Active".into()),
+    }
+}
+
+fn context_outcomes(f: &Fixture, op: Operation) -> (u64, u64, u64) {
+    let snapshot = f.owner.metrics.snapshot();
+    let outcomes = &snapshot.stages[&op][&Stage::ContextRead].outcomes;
+    (outcomes.success, outcomes.failure, outcomes.timeout)
+}
+
+#[tokio::test]
+async fn observation_reports_what_the_tv_says_is_in_front_of_a_black_frame() {
+    let f = fixture(vec![CaptureStep::Black, CaptureStep::Frame(1)]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(hdmi()),
+        ContextStep::Reported(ScreenContext {
+            foreground_app: Some("example.app".into()),
+            power_state: Some("Screen Saver".into()),
+        }),
+    ]);
+    let black = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(black.visual_change, VisualChange::Black);
+    assert_eq!(black.context, hdmi());
+    // The observation attached to an action carries its own, later read.
+    let report = f
+        .owner
+        .act(right(), &black.id, Some(ObserveOptions::default()))
+        .await
+        .unwrap();
+    let after = report.observation.unwrap();
+    assert_eq!(after.context.foreground_app.as_deref(), Some("example.app"));
+    assert_eq!(after.context.power_state.as_deref(), Some("Screen Saver"));
+    assert_eq!(context_outcomes(&f, Operation::Observe), (1, 0, 0));
+    assert_eq!(context_outcomes(&f, Operation::Press), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn failed_context_read_leaves_fields_unknown_and_the_observation_usable() {
+    let f = fixture(vec![CaptureStep::Frame(1), CaptureStep::Frame(2)]);
+    f.script.lock().unwrap().contexts.extend([
+        ContextStep::Reported(ScreenContext::default()),
+        ContextStep::Reported(ScreenContext {
+            foreground_app: Some("example.app".into()),
+            power_state: None,
+        }),
+    ]);
+    let before = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(before.context, ScreenContext::default());
+    assert_eq!(before.image.bytes, [1]);
+    // The ID from that observation still authorizes exactly one action.
+    let report = f
+        .owner
+        .act(right(), &before.id, Some(ObserveOptions::default()))
+        .await
+        .unwrap();
+    assert_eq!(report.delivery, Delivery::Sent);
+    assert_eq!(report.observation_error, None);
+    let after = report.observation.unwrap();
+    assert_eq!(after.context.foreground_app.as_deref(), Some("example.app"));
+    assert_eq!(after.context.power_state, None);
+    assert_eq!(
+        f.owner.act(right(), &before.id, None).await.err().unwrap(),
+        "Observation ID is stale; observe before acting"
+    );
+    assert_eq!(context_outcomes(&f, Operation::Observe), (0, 1, 0));
+    assert_eq!(context_outcomes(&f, Operation::Press), (0, 1, 0));
+    assert_eq!(f.script.lock().unwrap().buttons, [("RIGHT".into(), 1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_context_read_is_bounded_and_changes_no_delivery_result() {
+    let f = fixture(vec![
+        CaptureStep::Frame(1),
+        CaptureStep::Frame(2),
+        CaptureStep::Frame(3),
+    ]);
+    {
+        let mut script = f.script.lock().unwrap();
+        script.contexts.extend([
+            ContextStep::Pending,
+            ContextStep::Pending,
+            ContextStep::Pending,
+        ]);
+        script.sends.extend([IoStep::Ok, IoStep::Error]);
+    }
+    let started = tokio::time::Instant::now();
+    let before = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert_eq!(started.elapsed(), CONTEXT_TIMEOUT);
+    assert_eq!(before.context, ScreenContext::default());
+    assert_eq!(before.image.bytes, [1]);
+    assert!(!before.delivery_unresolved);
+
+    // A sent action stays sent, with its frame and a usable new ID.
+    let report = f
+        .owner
+        .act(right(), &before.id, Some(ObserveOptions::default()))
+        .await
+        .unwrap();
+    assert_eq!(report.delivery, Delivery::Sent);
+    assert_eq!(report.error, None);
+    assert_eq!(report.observation_error, None);
+    let after = report.observation.unwrap();
+    assert_eq!(after.context, ScreenContext::default());
+    assert_eq!(read_marker(&f.marker), Ok(Some(false)));
+
+    // An unknown delivery stays unresolved and blocked through a timed-out read.
+    let report = f.owner.act(right(), &after.id, None).await.unwrap();
+    assert_eq!(report.delivery, Delivery::Unknown);
+    let blocked = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    assert!(blocked.delivery_unresolved);
+    assert_eq!(blocked.context, ScreenContext::default());
+    assert_eq!(
+        f.owner.act(right(), &blocked.id, None).await.err().unwrap(),
+        UNRESOLVED
+    );
+    assert_eq!(read_marker(&f.marker), Ok(Some(true)));
+    assert_eq!(context_outcomes(&f, Operation::Observe), (0, 0, 2));
+    assert_eq!(context_outcomes(&f, Operation::Press), (0, 0, 1));
+    let script = f.script.lock().unwrap();
+    assert_eq!(script.buttons.len(), 2, "no action was resent");
+    assert_eq!(
+        script.calls,
+        [
+            "capture", "probe", "send", "capture", "probe", "send", "capture"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_during_a_context_read_leaves_no_usable_observation() {
+    let f = fixture(vec![CaptureStep::Frame(1), CaptureStep::Frame(2)]);
+    f.script
+        .lock()
+        .unwrap()
+        .contexts
+        .extend([ContextStep::Reported(hdmi()), ContextStep::Pending]);
+    let first = f.owner.observe(ObserveOptions::default()).await.unwrap();
+    let cancelled = tokio::time::timeout(
+        CONTEXT_TIMEOUT / 2,
+        f.owner.observe(ObserveOptions::default()),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    assert_eq!(
+        f.owner.act(right(), &first.id, None).await.err().unwrap(),
+        "Observe the TV before an action"
+    );
+    assert!(f.script.lock().unwrap().buttons.is_empty());
 }

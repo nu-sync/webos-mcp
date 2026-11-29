@@ -8,6 +8,11 @@ ignore = [
     # reached only through `russh` to verify signatures. No fixed release
     # exists yet; remove this entry when `russh` moves to a patched `rsa`.
     { id = "RUSTSEC-2023-0071", reason = "no RSA private-key operations; signing is delegated to the SSH agent" },
+    # `chrono` is flagged as unmaintained, not vulnerable, and has no
+    # replacement release. It is reached only through `rmcp` and `schemars`,
+    # which this program does not use for date handling. Remove this entry
+    # when `rmcp` drops or replaces it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; transitive through rmcp and schemars, no upgrade available" },
 ]
 
 [licenses]
